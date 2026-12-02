@@ -3,7 +3,7 @@
  * Plugin Name:       Advanced Password Policy & Login Audit
  * Plugin URI:        https://github.com/ramonromancastro/advanced-password-policy
  * Description:       Enforces password complexity with real-time validation, password history, configurable expiration policies, daily WP-Cron warnings, flexible LDAP/SSO exclusions, login logging, and WP-CLI commands.
- * Version:           2.2.0
+ * Version:           2.7.0
  * Requires at least: 6.0
  * Requires PHP:      7.4
  * Author:            Ramón Román Castro
@@ -21,7 +21,7 @@ if (!defined('ABSPATH')) {
 // 1. CONSTANTS, COMPATIBILITY (STANDARD & MU-PLUGIN) & CRON LIFECYCLE
 // =========================================================================
 
-define('ADVPP_VERSION', '2.2.0');
+define('ADVPP_VERSION', '2.7.0');
 define('ADVPP_CRON_HOOK', 'advpp_daily_password_warning_event');
 define('ADVPP_OPTION_KEY', 'advpp_settings');
 define('ADVPP_LOG_OPTION_KEY', 'advpp_login_log');
@@ -31,6 +31,35 @@ define('ADVPP_META_HISTORY', '_advpp_password_history');
 define('ADVPP_META_WARNING_SENT', '_advpp_password_warning_sent');
 define('ADVPP_META_LAST_LOGIN', '_advpp_last_login');
 define('ADVPP_META_LAST_LOGIN_IP', '_advpp_last_login_ip');
+define('ADVPP_META_LOGIN_LOCKOUTS', '_advpp_login_lockouts');
+
+/** Load the bundled translations for standard and must-use plugin installations. */
+function advpp_load_textdomain() {
+    $domain = 'advanced-password-policy';
+    $locales = array_unique([determine_locale(), get_locale()]);
+    $is_mu_plugin = defined('WPMU_PLUGIN_DIR')
+        && strpos(wp_normalize_path(__FILE__), wp_normalize_path(WPMU_PLUGIN_DIR)) === 0;
+
+    // Register the bundled directory for language switching and language-pack fallback.
+    if (!$is_mu_plugin) {
+        load_plugin_textdomain($domain, false, dirname(plugin_basename(__FILE__)) . '/languages');
+    }
+
+    foreach ($locales as $locale) {
+        $mofile = __DIR__ . '/languages/' . $domain . '-' . $locale . '.mo';
+        if (is_readable($mofile)) {
+            load_textdomain($domain, $mofile);
+            return;
+        }
+
+        $global_mofile = WP_LANG_DIR . '/plugins/' . $domain . '-' . $locale . '.mo';
+        if (is_readable($global_mofile)) {
+            load_textdomain($domain, $global_mofile);
+            return;
+        }
+    }
+}
+add_action('init', 'advpp_load_textdomain', 0);
 
 /**
  * Activation / Deactivation hooks (standard plugin installation).
@@ -68,7 +97,12 @@ function advpp_default_settings() {
         'require_symbol'      => 1,
         'expire_days'         => 90,
         'warning_days'        => 7,
+        'warning_email_batch_size' => 100,
         'history_count'       => 5,
+        'log_retention_days'  => 30,
+        'max_login_attempts'  => 5,
+        'login_lockout_minutes' => 15,
+        'login_attempt_window_minutes' => 15,
         'block_policy'        => 'redirect', // 'redirect', 'die', 'notice'
         'excluded_roles'      => [],
         'excluded_meta_rules' => "authenticated_by=ldap\nmo_ldap_user_dn\nadi_samaccountname\nsimple_ldap_login_dn\nauthldap_dn",
@@ -81,7 +115,167 @@ function advpp_get_settings() {
     if (!is_array($stored)) {
         $stored = [];
     }
-    return wp_parse_args($stored, advpp_default_settings());
+    $settings = wp_parse_args($stored, advpp_default_settings());
+    $settings['min_length'] = max(6, min(256, absint($settings['min_length'])));
+    $settings['history_count'] = min(20, absint($settings['history_count']));
+    $settings['log_max_entries'] = max(10, min(1000, absint($settings['log_max_entries'])));
+    $settings['log_retention_days'] = min(3650, absint($settings['log_retention_days']));
+    $settings['warning_email_batch_size'] = max(1, min(1000, absint($settings['warning_email_batch_size'])));
+    $settings['max_login_attempts'] = min(100, absint($settings['max_login_attempts']));
+    $settings['login_lockout_minutes'] = max(1, min(1440, absint($settings['login_lockout_minutes'])));
+    $settings['login_attempt_window_minutes'] = max(1, min(1440, absint($settings['login_attempt_window_minutes'])));
+    return $settings;
+}
+
+/** Return the user's current password-expiration compliance state. */
+function advpp_get_user_compliance_state($user_id, $settings, $now = null, $is_excluded = null) {
+    $now = $now === null ? time() : (int) $now;
+    $is_excluded = $is_excluded === null ? advpp_is_user_excluded($user_id) : (bool) $is_excluded;
+    if ($is_excluded) {
+        return ['status' => 'excluded', 'days_left' => null, 'expires_at' => null];
+    }
+    if ((int) $settings['expire_days'] <= 0) {
+        return ['status' => 'disabled', 'days_left' => null, 'expires_at' => null];
+    }
+
+    $last_changed = (int) get_user_meta($user_id, ADVPP_META_LAST_CHANGED, true);
+    if ($last_changed <= 0) {
+        return ['status' => 'not_initialized', 'days_left' => null, 'expires_at' => null];
+    }
+
+    $expires_at = $last_changed + ((int) $settings['expire_days'] * DAY_IN_SECONDS);
+    $days_left = (int) ceil(($expires_at - $now) / DAY_IN_SECONDS);
+    if ($days_left <= 0) {
+        $status = 'expired';
+    } elseif ((int) $settings['warning_days'] > 0 && $days_left <= (int) $settings['warning_days']) {
+        $status = 'expiring';
+    } else {
+        $status = 'compliant';
+    }
+    return ['status' => $status, 'days_left' => $days_left, 'expires_at' => $expires_at];
+}
+
+/** Iterate through all WordPress users in bounded batches. */
+function advpp_for_each_user($callback, $batch_size = 250) {
+    $batch_size = max(1, absint($batch_size));
+    $offset = 0;
+    do {
+        $users = get_users([
+            'number' => $batch_size,
+            'offset' => $offset,
+            'orderby' => 'ID',
+            'order' => 'ASC',
+            'fields' => 'all',
+        ]);
+        foreach ($users as $user) {
+            $callback($user);
+        }
+        $count = count($users);
+        $offset += $batch_size;
+    } while ($count === $batch_size);
+}
+
+/** Build a paginated compliance report by scanning users without loading them all at once. */
+function advpp_get_compliance_report($settings, $status_filter = 'all', $page = 1, $per_page = 50) {
+    $statuses = ['compliant', 'expiring', 'expired', 'not_initialized', 'excluded', 'disabled'];
+    $counts = array_fill_keys($statuses, 0);
+    $rows = [];
+    $matching_count = 0;
+    $start = (max(1, absint($page)) - 1) * $per_page;
+    $now = time();
+
+    advpp_for_each_user(static function ($user) use ($settings, $status_filter, &$counts, &$rows, &$matching_count, $start, $per_page, $now) {
+        $state = advpp_get_user_compliance_state($user->ID, $settings, $now);
+        $counts[$state['status']]++;
+        if ($status_filter !== 'all' && $state['status'] !== $status_filter) {
+            return;
+        }
+        if ($matching_count >= $start && count($rows) < $per_page) {
+            $rows[] = ['user' => $user, 'state' => $state];
+        }
+        $matching_count++;
+    });
+
+    return ['counts' => $counts, 'rows' => $rows, 'matching_count' => $matching_count, 'total_count' => array_sum($counts)];
+}
+
+/** Compare current and proposed policy status for each account. */
+function advpp_preview_policy_impact($current_settings, $proposed_settings) {
+    $changed_count = 0;
+    $status_changed_count = 0;
+    $transitions = [];
+    $examples = [];
+    $now = time();
+    advpp_for_each_user(static function ($user) use ($current_settings, $proposed_settings, &$changed_count, &$status_changed_count, &$transitions, &$examples, $now) {
+        $before_excluded = advpp_is_user_excluded($user->ID, $current_settings);
+        $after_excluded = advpp_is_user_excluded($user->ID, $proposed_settings);
+        $before = advpp_get_user_compliance_state($user->ID, $current_settings, $now, $before_excluded);
+        $after = advpp_get_user_compliance_state($user->ID, $proposed_settings, $now, $after_excluded);
+        $status_changed = $before['status'] !== $after['status'];
+        $expiration_changed = $before['expires_at'] !== $after['expires_at'];
+        if (!$status_changed && !$expiration_changed) {
+            return;
+        }
+        $changed_count++;
+        if ($status_changed) {
+            $status_changed_count++;
+            $transition = $before['status'] . '|' . $after['status'];
+            $transitions[$transition] = ($transitions[$transition] ?? 0) + 1;
+        }
+        if (count($examples) < 20) {
+            $examples[] = [
+                'login' => $user->user_login,
+                'before' => $before,
+                'after' => $after,
+            ];
+        }
+    });
+    return [
+        'changed_count' => $changed_count,
+        'status_changed_count' => $status_changed_count,
+        'transitions' => $transitions,
+        'examples' => $examples,
+    ];
+}
+
+/** Human-readable labels for compliance states. */
+function advpp_compliance_status_label($status) {
+    $labels = [
+        'compliant' => __('Compliant', 'advanced-password-policy'),
+        'expiring' => __('Expiring soon', 'advanced-password-policy'),
+        'expired' => __('Expired', 'advanced-password-policy'),
+        'not_initialized' => __('Not initialized', 'advanced-password-policy'),
+        'excluded' => __('Excluded (LDAP/Role)', 'advanced-password-policy'),
+        'disabled' => __('Expiration disabled', 'advanced-password-policy'),
+    ];
+    return $labels[$status] ?? __('Unknown', 'advanced-password-policy');
+}
+
+/** Explain the conditions used for each password-expiration compliance state. */
+function advpp_compliance_status_description($status, $settings) {
+    $descriptions = [
+        'compliant' => sprintf(
+            /* translators: %d: configured number of days before expiration for warnings */
+            __('The password is not expired and is outside the configured %d-day warning period.', 'advanced-password-policy'),
+            absint($settings['warning_days'])
+        ),
+        'expiring' => sprintf(
+            /* translators: %d: configured warning period in days */
+            __('The password expires within the next %d day(s), but has not expired yet.', 'advanced-password-policy'),
+            absint($settings['warning_days'])
+        ),
+        'expired' => __('The configured password lifetime has ended or passed.', 'advanced-password-policy'),
+        'not_initialized' => __('The password change date is not recorded, so expiration cannot be calculated until the user signs in successfully or changes the password.', 'advanced-password-policy'),
+        'excluded' => __('The account matches an excluded role or user-meta rule, so password expiration is not enforced for it.', 'advanced-password-policy'),
+        'disabled' => __('Password expiration is disabled globally because Password Expire Days is set to 0.', 'advanced-password-policy'),
+    ];
+    return $descriptions[$status] ?? '';
+}
+
+/** Prevent spreadsheet formulas when exporting account data as CSV. */
+function advpp_csv_safe_cell($value) {
+    $value = (string) $value;
+    return preg_match('/^[\x00-\x20]*[=+@\-]/', $value) ? "'" . $value : $value;
 }
 
 /**
@@ -90,13 +284,15 @@ function advpp_get_settings() {
  * @param int $user_id WordPress user ID.
  * @return bool
  */
-function advpp_is_user_excluded($user_id) {
+function advpp_is_user_excluded($user_id, $settings_override = null) {
     $user_id = absint($user_id);
     if (!$user_id) {
         return false;
     }
 
-    $settings = advpp_get_settings();
+    $settings = is_array($settings_override)
+        ? wp_parse_args($settings_override, advpp_get_settings())
+        : advpp_get_settings();
     $excluded = false;
 
     // 1. Check excluded roles
@@ -149,8 +345,108 @@ function advpp_is_user_excluded($user_id) {
  */
 function advpp_get_client_ip() {
     $ip = isset($_SERVER['REMOTE_ADDR']) ? sanitize_text_field(wp_unslash($_SERVER['REMOTE_ADDR'])) : '0.0.0.0';
-    return $ip;
+    return filter_var($ip, FILTER_VALIDATE_IP) ? $ip : '0.0.0.0';
 }
+
+/** Build a privacy-preserving transient key for one username and source IP. */
+function advpp_login_attempt_key($prefix, $username, $ip = null) {
+    $ip = $ip === null ? advpp_get_client_ip() : $ip;
+    $username = is_scalar($username) ? (string) $username : '';
+    $identity = strtolower(trim($username)) . '|' . (string) $ip;
+    return $prefix . substr(hash_hmac('sha256', $identity, wp_salt('auth')), 0, 40);
+}
+
+/** Return the remaining lockout time in minutes, or zero when not locked. */
+function advpp_login_lockout_remaining($username, $ip = null) {
+    if (!is_scalar($username) || trim((string) $username) === '') {
+        return 0;
+    }
+    $expires = (int) get_transient(advpp_login_attempt_key('advpp_login_lock_', $username, $ip));
+    return $expires > time() ? max(1, (int) ceil(($expires - time()) / MINUTE_IN_SECONDS)) : 0;
+}
+
+/** Get a user's active lockouts, removing records whose transient has expired. */
+function advpp_get_active_login_lockouts($user_id) {
+    $lockouts = get_user_meta($user_id, ADVPP_META_LOGIN_LOCKOUTS, true);
+    if (!is_array($lockouts)) {
+        return [];
+    }
+
+    $stored_count = count($lockouts);
+    $active = [];
+    foreach ($lockouts as $lock_key => $record) {
+        $expires = is_array($record) && isset($record['expires']) ? absint($record['expires']) : 0;
+        $lock_value = get_transient($lock_key);
+        if ($expires > time() && (int) $lock_value === $expires) {
+            $active[$lock_key] = $record;
+            continue;
+        }
+        delete_transient($lock_key);
+        if (is_array($record) && !empty($record['attempt_key'])) {
+            delete_transient($record['attempt_key']);
+        }
+        unset($lockouts[$lock_key]);
+    }
+
+    if (count($active) !== $stored_count) {
+        update_user_meta($user_id, ADVPP_META_LOGIN_LOCKOUTS, $lockouts);
+    }
+    return $active;
+}
+
+/** Index a lockout against its WordPress user so administrators can inspect and clear it. */
+function advpp_register_user_login_lockout($user_id, $lock_key, $attempt_key, $expires) {
+    $lockouts = get_user_meta($user_id, ADVPP_META_LOGIN_LOCKOUTS, true);
+    if (!is_array($lockouts)) {
+        $lockouts = [];
+    }
+    $lockouts[$lock_key] = [
+        'expires' => absint($expires),
+        'attempt_key' => $attempt_key,
+    ];
+    update_user_meta($user_id, ADVPP_META_LOGIN_LOCKOUTS, $lockouts);
+}
+
+/** Clear every tracked username/IP lockout for a user. */
+function advpp_clear_user_login_lockouts($user_id) {
+    $lockouts = get_user_meta($user_id, ADVPP_META_LOGIN_LOCKOUTS, true);
+    if (!is_array($lockouts)) {
+        delete_user_meta($user_id, ADVPP_META_LOGIN_LOCKOUTS);
+        return false;
+    }
+    foreach ($lockouts as $lock_key => $record) {
+        delete_transient($lock_key);
+        if (is_array($record) && !empty($record['attempt_key'])) {
+            delete_transient($record['attempt_key']);
+        }
+    }
+    delete_user_meta($user_id, ADVPP_META_LOGIN_LOCKOUTS);
+    return !empty($lockouts);
+}
+
+/** Reject locked username/IP pairs before WordPress checks the supplied password. */
+add_filter('authenticate', function ($user, $username, $password) {
+    if (!is_scalar($username) || trim((string) $username) === '') {
+        return $user;
+    }
+    $settings = advpp_get_settings();
+    if ($settings['max_login_attempts'] <= 0) {
+        return $user;
+    }
+    $remaining = advpp_login_lockout_remaining($username);
+    if ($remaining > 0) {
+        // Override errors from earlier authentication callbacks so the active lockout wins.
+        return new WP_Error(
+            'advpp_login_locked',
+            sprintf(
+                /* translators: %d: minutes remaining in the login lockout */
+                __('0 attempts remaining. Try again in about %d minute(s).', 'advanced-password-policy'),
+                $remaining
+            )
+        );
+    }
+    return $user;
+}, 5, 3);
 
 // =========================================================================
 // 3. ADMIN GUI (SETTINGS, USER AUDIT & LOGIN LOG)
@@ -294,6 +590,44 @@ add_action('admin_init', function () {
         return;
     }
 
+    // Export the current compliance report as a spreadsheet-safe CSV.
+    // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Nonce and capability are verified below.
+    if (isset($_GET['advpp_export_compliance'])) {
+        check_admin_referer('advpp_export_compliance');
+        $allowed_statuses = ['all', 'compliant', 'expiring', 'expired', 'not_initialized', 'excluded', 'disabled'];
+        $status_filter = isset($_GET['compliance_status']) ? sanitize_key(wp_unslash($_GET['compliance_status'])) : 'all';
+        if (!in_array($status_filter, $allowed_statuses, true)) {
+            $status_filter = 'all';
+        }
+
+        nocache_headers();
+        header('Content-Type: text/csv; charset=utf-8');
+        header('Content-Disposition: attachment; filename="password-policy-compliance-' . gmdate('Y-m-d') . '.csv"');
+        $output = fopen('php://output', 'w');
+        if ($output === false) {
+            wp_die(esc_html__('Unable to create the compliance export.', 'advanced-password-policy'));
+        }
+        fputcsv($output, ['Username', 'Email', 'Roles', 'Status', 'Days Remaining', 'Expiration Date']);
+        $settings = advpp_get_settings();
+        $now = time();
+        advpp_for_each_user(static function ($user) use ($output, $settings, $status_filter, $now) {
+            $state = advpp_get_user_compliance_state($user->ID, $settings, $now);
+            if ($status_filter !== 'all' && $state['status'] !== $status_filter) {
+                return;
+            }
+            fputcsv($output, [
+                advpp_csv_safe_cell($user->user_login),
+                advpp_csv_safe_cell($user->user_email),
+                advpp_csv_safe_cell(implode(', ', (array) $user->roles)),
+                advpp_csv_safe_cell(wp_strip_all_tags(advpp_compliance_status_label($state['status']))),
+                $state['days_left'] === null ? '' : $state['days_left'],
+                $state['expires_at'] ? wp_date('Y-m-d H:i:s', $state['expires_at']) : '',
+            ]);
+        });
+        fclose($output);
+        exit;
+    }
+
     // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only pagination parameter.
     $paged = isset($_GET['paged']) ? max(1, absint(wp_unslash($_GET['paged']))) : 1;
 
@@ -316,6 +650,12 @@ add_action('admin_init', function () {
             wp_safe_redirect(add_query_arg(['page' => 'advpp-settings', 'tab' => 'audit', 'paged' => $paged, 'advpp_msg' => 'reset'], admin_url('admin.php')));
             exit;
         }
+
+        if ($action === 'unlock_login') {
+            advpp_clear_user_login_lockouts($user_id);
+            wp_safe_redirect(add_query_arg(['page' => 'advpp-settings', 'tab' => 'audit', 'paged' => $paged, 'advpp_msg' => 'login_unlocked'], admin_url('admin.php')));
+            exit;
+        }
     }
 
     // 2. Bulk user actions
@@ -329,6 +669,22 @@ add_action('admin_init', function () {
 
         $user_ids = array_filter($user_ids);
         $count    = 0;
+
+        if ($bulk_action === 'unlock_login' && !empty($user_ids)) {
+            foreach ($user_ids as $uid) {
+                if (advpp_clear_user_login_lockouts($uid)) {
+                    $count++;
+                }
+            }
+            wp_safe_redirect(add_query_arg([
+                'page' => 'advpp-settings',
+                'tab' => 'audit',
+                'paged' => $paged,
+                'advpp_msg' => 'bulk_login_unlocked',
+                'advpp_count' => $count,
+            ], admin_url('admin.php')));
+            exit;
+        }
 
         if (in_array($bulk_action, ['force_expire', 'reset_timer'], true) && !empty($user_ids)) {
             $now = time();
@@ -474,6 +830,8 @@ function advpp_render_admin_page() {
 
     // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only tab navigation parameter.
     $active_tab = isset($_GET['tab']) ? sanitize_key(wp_unslash($_GET['tab'])) : 'settings';
+    $submitted_settings = null;
+    $policy_preview = null;
 
     // Handle Settings Save (sanitize each field individually, never process raw $_POST array directly)
     if ($active_tab === 'settings' && isset($_POST['advpp_settings']) && is_array($_POST['advpp_settings'])) {
@@ -482,17 +840,23 @@ function advpp_render_admin_page() {
         $allowed_policies = ['redirect', 'die', 'notice'];
 
         $min_length        = isset($_POST['advpp_settings']['min_length']) ? max(6, absint(wp_unslash($_POST['advpp_settings']['min_length']))) : 13;
+        $min_length        = min(256, $min_length);
         $require_uppercase = isset($_POST['advpp_settings']['require_uppercase']) ? 1 : 0;
         $require_lowercase = isset($_POST['advpp_settings']['require_lowercase']) ? 1 : 0;
         $require_number    = isset($_POST['advpp_settings']['require_number']) ? 1 : 0;
         $require_symbol    = isset($_POST['advpp_settings']['require_symbol']) ? 1 : 0;
         $expire_days       = isset($_POST['advpp_settings']['expire_days']) ? absint(wp_unslash($_POST['advpp_settings']['expire_days'])) : 90;
         $warning_days      = isset($_POST['advpp_settings']['warning_days']) ? absint(wp_unslash($_POST['advpp_settings']['warning_days'])) : 7;
-        $history_count     = isset($_POST['advpp_settings']['history_count']) ? absint(wp_unslash($_POST['advpp_settings']['history_count'])) : 5;
+        $warning_email_batch_size = isset($_POST['advpp_settings']['warning_email_batch_size']) ? max(1, min(1000, absint(wp_unslash($_POST['advpp_settings']['warning_email_batch_size'])))) : 100;
+        $history_count     = isset($_POST['advpp_settings']['history_count']) ? min(20, absint(wp_unslash($_POST['advpp_settings']['history_count']))) : 5;
         $block_policy_in   = isset($_POST['advpp_settings']['block_policy']) ? sanitize_key(wp_unslash($_POST['advpp_settings']['block_policy'])) : 'redirect';
         $block_policy      = in_array($block_policy_in, $allowed_policies, true) ? $block_policy_in : 'redirect';
         $meta_rules        = isset($_POST['advpp_settings']['excluded_meta_rules']) ? sanitize_textarea_field(wp_unslash($_POST['advpp_settings']['excluded_meta_rules'])) : '';
         $log_max_entries   = isset($_POST['advpp_settings']['log_max_entries']) ? max(10, min(1000, absint(wp_unslash($_POST['advpp_settings']['log_max_entries'])))) : 100;
+        $log_retention_days = isset($_POST['advpp_settings']['log_retention_days']) ? min(3650, absint(wp_unslash($_POST['advpp_settings']['log_retention_days']))) : 30;
+        $max_login_attempts = isset($_POST['advpp_settings']['max_login_attempts']) ? min(100, absint(wp_unslash($_POST['advpp_settings']['max_login_attempts']))) : 5;
+        $login_lockout_minutes = isset($_POST['advpp_settings']['login_lockout_minutes']) ? max(1, min(1440, absint(wp_unslash($_POST['advpp_settings']['login_lockout_minutes'])))) : 15;
+        $login_attempt_window_minutes = isset($_POST['advpp_settings']['login_attempt_window_minutes']) ? max(1, min(1440, absint(wp_unslash($_POST['advpp_settings']['login_attempt_window_minutes'])))) : 15;
 
         $excluded_roles = [];
         if (isset($_POST['advpp_settings']['excluded_roles']) && is_array($_POST['advpp_settings']['excluded_roles'])) {
@@ -507,15 +871,25 @@ function advpp_render_admin_page() {
             'require_symbol'      => $require_symbol,
             'expire_days'         => $expire_days,
             'warning_days'        => $warning_days,
+            'warning_email_batch_size' => $warning_email_batch_size,
             'history_count'       => $history_count,
             'block_policy'        => $block_policy,
             'excluded_roles'      => $excluded_roles,
             'excluded_meta_rules' => $meta_rules,
             'log_max_entries'     => $log_max_entries,
+            'log_retention_days'  => $log_retention_days,
+            'max_login_attempts'  => $max_login_attempts,
+            'login_lockout_minutes' => $login_lockout_minutes,
+            'login_attempt_window_minutes' => $login_attempt_window_minutes,
         ];
 
-        update_option(ADVPP_OPTION_KEY, $sanitized);
-        echo '<div class="notice notice-success is-dismissible"><p>' . esc_html__('Settings saved successfully.', 'advanced-password-policy') . '</p></div>';
+        if (isset($_POST['advpp_preview_policy'])) {
+            $submitted_settings = $sanitized;
+            $policy_preview = advpp_preview_policy_impact(advpp_get_settings(), $sanitized);
+        } else {
+            update_option(ADVPP_OPTION_KEY, $sanitized);
+            echo '<div class="notice notice-success is-dismissible"><p>' . esc_html__('Settings saved successfully.', 'advanced-password-policy') . '</p></div>';
+        }
     }
 
     // Feedback messages
@@ -534,7 +908,10 @@ function advpp_render_admin_page() {
             'bulk_expired' => ['type' => 'success', 'text' => sprintf(__('%d user password(s) marked as expired.', 'advanced-password-policy'), $count)],
             /* translators: %d: number of users updated */
             'bulk_reset'   => ['type' => 'success', 'text' => sprintf(__('Password timer reset for %d user(s).', 'advanced-password-policy'), $count)],
-            'bulk_none'    => ['type' => 'warning', 'text' => __('Please select a bulk action and at least one local user.', 'advanced-password-policy')],
+            'login_unlocked' => ['type' => 'success', 'text' => __('Login lockouts cleared for this user.', 'advanced-password-policy')],
+            /* translators: %d: number of users unlocked */
+            'bulk_login_unlocked' => ['type' => 'success', 'text' => sprintf(__('Login lockouts cleared for %d user(s).', 'advanced-password-policy'), $count)],
+            'bulk_none'    => ['type' => 'warning', 'text' => __('Please select an action and at least one user.', 'advanced-password-policy')],
         ];
         if (isset($notices[$msg])) {
             printf(
@@ -555,6 +932,9 @@ function advpp_render_admin_page() {
             <a href="<?php echo esc_url(admin_url('admin.php?page=advpp-settings&tab=audit')); ?>" class="nav-tab <?php echo $active_tab === 'audit' ? 'nav-tab-active' : ''; ?>">
                 <?php esc_html_e('User Audit', 'advanced-password-policy'); ?>
             </a>
+            <a href="<?php echo esc_url(admin_url('admin.php?page=advpp-settings&tab=compliance')); ?>" class="nav-tab <?php echo $active_tab === 'compliance' ? 'nav-tab-active' : ''; ?>">
+                <?php esc_html_e('Compliance Report', 'advanced-password-policy'); ?>
+            </a>
             <a href="<?php echo esc_url(admin_url('admin.php?page=advpp-settings&tab=log')); ?>" class="nav-tab <?php echo $active_tab === 'log' ? 'nav-tab-active' : ''; ?>">
                 <?php esc_html_e('Login Log', 'advanced-password-policy'); ?>
             </a>
@@ -563,26 +943,32 @@ function advpp_render_admin_page() {
         <?php
         if ($active_tab === 'audit') {
             advpp_render_audit_tab();
+        } elseif ($active_tab === 'compliance') {
+            advpp_render_compliance_tab();
         } elseif ($active_tab === 'log') {
             advpp_render_log_tab();
         } else {
-            advpp_render_settings_tab();
+            advpp_render_settings_tab($submitted_settings, $policy_preview);
         }
         ?>
     </div>
     <?php
 }
 
-function advpp_render_settings_tab() {
-    $s     = advpp_get_settings();
+function advpp_render_settings_tab($submitted_settings = null, $policy_preview = null) {
+    $s     = is_array($submitted_settings) ? wp_parse_args($submitted_settings, advpp_get_settings()) : advpp_get_settings();
     $roles = wp_roles()->get_names();
     ?>
     <form method="post">
         <?php wp_nonce_field('advpp_settings_save', 'advpp_nonce'); ?>
+        <?php if (is_array($policy_preview)) : ?>
+            <?php advpp_render_policy_preview($policy_preview); ?>
+        <?php endif; ?>
         <table class="form-table" role="presentation">
+            <tr class="advpp-settings-section"><th colspan="2"><h2 class="title"><?php esc_html_e('Password Complexity', 'advanced-password-policy'); ?></h2></th></tr>
             <tr>
                 <th scope="row"><?php esc_html_e('Min Length', 'advanced-password-policy'); ?></th>
-                <td><input type="number" min="6" name="advpp_settings[min_length]" value="<?php echo esc_attr($s['min_length']); ?>" /></td>
+                <td><input type="number" min="6" max="256" name="advpp_settings[min_length]" value="<?php echo esc_attr($s['min_length']); ?>" /></td>
             </tr>
             <tr>
                 <th scope="row"><?php esc_html_e('Complexity Requirements', 'advanced-password-policy'); ?></th>
@@ -593,6 +979,7 @@ function advpp_render_settings_tab() {
                     <label><input type="checkbox" name="advpp_settings[require_symbol]" value="1" <?php checked(1, $s['require_symbol']); ?> /> <?php esc_html_e('Require Symbol (!@#$...)', 'advanced-password-policy'); ?></label>
                 </td>
             </tr>
+            <tr class="advpp-settings-section"><th colspan="2"><h2 class="title"><?php esc_html_e('Expiration and Password History', 'advanced-password-policy'); ?></h2></th></tr>
             <tr>
                 <th scope="row"><?php esc_html_e('Password Expire Days', 'advanced-password-policy'); ?></th>
                 <td>
@@ -608,19 +995,28 @@ function advpp_render_settings_tab() {
                 </td>
             </tr>
             <tr>
+                <th scope="row"><?php esc_html_e('Reminder Email Batch Size (users)', 'advanced-password-policy'); ?></th>
+                <td>
+                    <input type="number" min="1" max="1000" name="advpp_settings[warning_email_batch_size]" value="<?php echo esc_attr($s['warning_email_batch_size']); ?>" />
+                    <p class="description"><?php esc_html_e('Number of user accounts checked per scheduled run. The default is 100; each following batch is scheduled 10 seconds later.', 'advanced-password-policy'); ?></p>
+                    <p class="description" style="color:#b32d2e;font-weight:600;"><?php esc_html_e('High values can increase server load and send many emails in a short time. Keep this value low on shared hosting or sites with limited mail capacity; increase it only when the server can handle the extra work.', 'advanced-password-policy'); ?></p>
+                </td>
+            </tr>
+            <tr>
                 <th scope="row"><?php esc_html_e('Password History Count', 'advanced-password-policy'); ?></th>
-                <td><input type="number" min="0" name="advpp_settings[history_count]" value="<?php echo esc_attr($s['history_count']); ?>" /></td>
+                <td><input type="number" min="0" max="20" name="advpp_settings[history_count]" value="<?php echo esc_attr($s['history_count']); ?>" /></td>
             </tr>
             <tr>
                 <th scope="row"><?php esc_html_e('Expiration Blocking Policy', 'advanced-password-policy'); ?></th>
                 <td>
                     <select name="advpp_settings[block_policy]">
-                        <option value="redirect" <?php selected($s['block_policy'], 'redirect'); ?>><?php esc_html_e('Redirect to Lost Password screen (Recommended)', 'advanced-password-policy'); ?></option>
+                        <option value="redirect" <?php selected($s['block_policy'], 'redirect'); ?>><?php esc_html_e('Block login and show password reset link (Recommended)', 'advanced-password-policy'); ?></option>
                         <option value="die" <?php selected($s['block_policy'], 'die'); ?>><?php esc_html_e('Hard Block (wp_die)', 'advanced-password-policy'); ?></option>
                         <option value="notice" <?php selected($s['block_policy'], 'notice'); ?>><?php esc_html_e('Soft Warning (Allow login, show persistent admin notice)', 'advanced-password-policy'); ?></option>
                     </select>
                 </td>
             </tr>
+            <tr class="advpp-settings-section"><th colspan="2"><h2 class="title"><?php esc_html_e('External Account Exclusions', 'advanced-password-policy'); ?></h2></th></tr>
             <tr>
                 <th scope="row"><?php esc_html_e('Excluded User Meta Rules (LDAP / SSO)', 'advanced-password-policy'); ?></th>
                 <td>
@@ -639,18 +1035,201 @@ function advpp_render_settings_tab() {
                     <?php endforeach; ?>
                 </td>
             </tr>
+            <tr class="advpp-settings-section"><th colspan="2"><h2 class="title"><?php esc_html_e('Login Audit', 'advanced-password-policy'); ?></h2></th></tr>
             <tr>
                 <th scope="row"><?php esc_html_e('Login Log Max Entries', 'advanced-password-policy'); ?></th>
                 <td><input type="number" min="10" max="1000" name="advpp_settings[log_max_entries]" value="<?php echo esc_attr($s['log_max_entries']); ?>" /></td>
             </tr>
+            <tr>
+                <th scope="row"><?php esc_html_e('Login Log Retention (days)', 'advanced-password-policy'); ?></th>
+                <td><input type="number" min="0" max="3650" name="advpp_settings[log_retention_days]" value="<?php echo esc_attr($s['log_retention_days']); ?>" />
+                    <p class="description"><?php esc_html_e('Set to 0 to retain entries until the maximum entry count is reached.', 'advanced-password-policy'); ?></p>
+                </td>
+            </tr>
+            <tr class="advpp-settings-section"><th colspan="2"><h2 class="title"><?php esc_html_e('Failed Login Protection', 'advanced-password-policy'); ?></h2></th></tr>
+            <tr>
+                <th scope="row"><?php esc_html_e('Maximum Failed Login Attempts', 'advanced-password-policy'); ?></th>
+                <td><input type="number" min="0" max="100" name="advpp_settings[max_login_attempts]" value="<?php echo esc_attr($s['max_login_attempts']); ?>" />
+                    <p class="description"><?php esc_html_e('Failed attempts are counted for each username and source IP over the configured window. Set to 0 to disable lockouts.', 'advanced-password-policy'); ?></p>
+                </td>
+            </tr>
+            <tr>
+                <th scope="row"><?php esc_html_e('Failed Login Attempt Window (minutes)', 'advanced-password-policy'); ?></th>
+                <td><input type="number" min="1" max="1440" name="advpp_settings[login_attempt_window_minutes]" value="<?php echo esc_attr($s['login_attempt_window_minutes']); ?>" />
+                    <p class="description"><?php esc_html_e('How long failed attempts are counted before the counter expires (1 minute to 24 hours).', 'advanced-password-policy'); ?></p>
+                </td>
+            </tr>
+            <tr>
+                <th scope="row"><?php esc_html_e('Login Lockout Duration (minutes)', 'advanced-password-policy'); ?></th>
+                <td><input type="number" min="1" max="1440" name="advpp_settings[login_lockout_minutes]" value="<?php echo esc_attr($s['login_lockout_minutes']); ?>" />
+                    <p class="description"><?php esc_html_e('How long the username/IP pair is blocked after reaching the failed-attempt limit (maximum 24 hours).', 'advanced-password-policy'); ?></p>
+                </td>
+            </tr>
         </table>
-        <?php submit_button(); ?>
+        <p class="submit">
+            <?php submit_button(__('Preview Policy Impact', 'advanced-password-policy'), 'secondary', 'advpp_preview_policy', false); ?>
+            <?php submit_button(__('Save Settings', 'advanced-password-policy'), 'primary', 'advpp_save_settings', false); ?>
+        </p>
     </form>
     <?php
 }
 
+/** Render the non-persistent policy impact preview above the settings form. */
+function advpp_render_policy_preview($preview) {
+    ?>
+    <div class="notice notice-info inline">
+        <p><strong><?php esc_html_e('Policy preview only: no settings have been saved.', 'advanced-password-policy'); ?></strong></p>
+        <p><?php esc_html_e('The preview covers password expiration states, expiration dates, and account exclusions. It cannot evaluate existing passwords against changed complexity rules because plaintext passwords are never available.', 'advanced-password-policy'); ?></p>
+        <p>
+            <?php
+            printf(
+                /* translators: %d: number of user accounts affected by the proposed settings */
+                esc_html__('%d user account(s) would have a different compliance state or expiration date.', 'advanced-password-policy'),
+                absint($preview['changed_count'])
+            );
+            ?>
+            <?php
+            printf(
+                /* translators: %d: number of user accounts whose compliance status changes */
+                esc_html__('%d account(s) would change compliance status.', 'advanced-password-policy'),
+                absint($preview['status_changed_count'])
+            );
+            ?>
+        </p>
+        <?php if (!empty($preview['examples'])) : ?>
+            <p><strong><?php esc_html_e('First affected accounts (up to 20):', 'advanced-password-policy'); ?></strong></p>
+            <ul>
+                <?php foreach ($preview['examples'] as $example) : ?>
+                    <li>
+                        <strong><?php echo esc_html($example['login']); ?></strong>:
+                        <?php echo esc_html(advpp_compliance_status_label($example['before']['status'])); ?>
+                        &rarr;
+                        <?php echo esc_html(advpp_compliance_status_label($example['after']['status'])); ?>
+                        <?php if ($example['before']['expires_at'] !== $example['after']['expires_at']) : ?>
+                            (<?php esc_html_e('expiration', 'advanced-password-policy'); ?>:
+                            <?php echo esc_html($example['before']['expires_at'] ? wp_date(get_option('date_format'), $example['before']['expires_at']) : __('not scheduled', 'advanced-password-policy')); ?>
+                            &rarr;
+                            <?php echo esc_html($example['after']['expires_at'] ? wp_date(get_option('date_format'), $example['after']['expires_at']) : __('not scheduled', 'advanced-password-policy')); ?>)
+                        <?php endif; ?>
+                    </li>
+                <?php endforeach; ?>
+            </ul>
+        <?php else : ?>
+            <p><?php esc_html_e('The proposed settings do not change any user compliance status or expiration date.', 'advanced-password-policy'); ?></p>
+        <?php endif; ?>
+    </div>
+    <?php
+}
+
+/** Render account counts, a filterable compliance list, and a CSV export link. */
+function advpp_render_compliance_tab() {
+    $allowed_statuses = ['all', 'compliant', 'expiring', 'expired', 'not_initialized', 'excluded', 'disabled'];
+    // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only status filter.
+    $status_filter = isset($_GET['compliance_status']) ? sanitize_key(wp_unslash($_GET['compliance_status'])) : 'all';
+    if (!in_array($status_filter, $allowed_statuses, true)) {
+        $status_filter = 'all';
+    }
+    // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only pagination parameter.
+    $page = isset($_GET['paged']) ? max(1, absint(wp_unslash($_GET['paged']))) : 1;
+    $per_page = 50;
+    $settings = advpp_get_settings();
+    $report = advpp_get_compliance_report($settings, $status_filter, $page, $per_page);
+    $total_pages = max(1, (int) ceil($report['matching_count'] / $per_page));
+    $export_url = wp_nonce_url(
+        add_query_arg([
+            'page' => 'advpp-settings',
+            'tab' => 'compliance',
+            'advpp_export_compliance' => 1,
+            'compliance_status' => $status_filter,
+        ], admin_url('admin.php')),
+        'advpp_export_compliance'
+    );
+    $status_options = [
+        'all' => __('All statuses', 'advanced-password-policy'),
+        'compliant' => advpp_compliance_status_label('compliant'),
+        'expiring' => advpp_compliance_status_label('expiring'),
+        'expired' => advpp_compliance_status_label('expired'),
+        'not_initialized' => advpp_compliance_status_label('not_initialized'),
+        'excluded' => advpp_compliance_status_label('excluded'),
+        'disabled' => advpp_compliance_status_label('disabled'),
+    ];
+    ?>
+    <p><?php esc_html_e('Current password expiration compliance across WordPress accounts. These states cover expiration and exclusions only; the report cannot verify existing passwords against complexity or password-history rules. The report scans users in batches and applies the active role and user-meta exclusion rules.', 'advanced-password-policy'); ?></p>
+    <p><a class="button button-secondary" href="<?php echo esc_url($export_url); ?>"><?php esc_html_e('Export CSV', 'advanced-password-policy'); ?></a></p>
+
+    <div class="advpp-compliance-summary" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:16px;margin:20px 0;">
+        <?php foreach ($status_options as $status => $label) :
+            if ($status === 'all') {
+                continue;
+            }
+            $filter_url = add_query_arg(['page' => 'advpp-settings', 'tab' => 'compliance', 'compliance_status' => $status], admin_url('admin.php'));
+        ?>
+            <a href="<?php echo esc_url($filter_url); ?>" class="postbox" style="box-sizing:border-box;display:flex;flex-direction:column;min-height:145px;margin:0;padding:16px 18px;text-decoration:none;">
+                <strong style="font-size:14px;line-height:1.4;"><?php echo esc_html($label); ?></strong>
+                <span style="display:block;font-size:26px;line-height:1.2;margin:8px 0 10px;"><?php echo esc_html(number_format_i18n($report['counts'][$status])); ?></span>
+                <span style="display:block;color:#50575e;font-size:13px;line-height:1.5;margin-top:auto;"><?php echo esc_html(advpp_compliance_status_description($status, $settings)); ?></span>
+            </a>
+        <?php endforeach; ?>
+    </div>
+
+    <form method="get" style="margin:12px 0;">
+        <input type="hidden" name="page" value="advpp-settings" />
+        <input type="hidden" name="tab" value="compliance" />
+        <label for="advpp-compliance-status"><?php esc_html_e('Filter by status:', 'advanced-password-policy'); ?></label>
+        <select id="advpp-compliance-status" name="compliance_status">
+            <?php foreach ($status_options as $status => $label) : ?>
+                <option value="<?php echo esc_attr($status); ?>" <?php selected($status_filter, $status); ?>><?php echo esc_html($label); ?></option>
+            <?php endforeach; ?>
+        </select>
+        <?php submit_button(__('Filter', 'advanced-password-policy'), 'secondary', '', false); ?>
+    </form>
+
+    <table class="widefat striped">
+        <thead><tr>
+            <th><?php esc_html_e('Username', 'advanced-password-policy'); ?></th>
+            <th><?php esc_html_e('Email', 'advanced-password-policy'); ?></th>
+            <th><?php esc_html_e('Roles', 'advanced-password-policy'); ?></th>
+            <th><?php esc_html_e('Compliance', 'advanced-password-policy'); ?></th>
+            <th><?php esc_html_e('Days Remaining', 'advanced-password-policy'); ?></th>
+            <th><?php esc_html_e('Expiration Date', 'advanced-password-policy'); ?></th>
+        </tr></thead>
+        <tbody>
+            <?php if (empty($report['rows'])) : ?>
+                <tr><td colspan="6"><?php esc_html_e('No accounts match this status.', 'advanced-password-policy'); ?></td></tr>
+            <?php else : ?>
+                <?php foreach ($report['rows'] as $row) :
+                    $user = $row['user'];
+                    $state = $row['state'];
+                ?>
+                    <tr>
+                        <td><strong><?php echo esc_html($user->user_login); ?></strong></td>
+                        <td><?php echo esc_html($user->user_email); ?></td>
+                        <td><?php echo esc_html(implode(', ', (array) $user->roles)); ?></td>
+                        <td><?php echo esc_html(advpp_compliance_status_label($state['status'])); ?></td>
+                        <td><?php echo $state['days_left'] === null ? '&mdash;' : esc_html((string) $state['days_left']); ?></td>
+                        <td><?php echo $state['expires_at'] ? esc_html(wp_date(get_option('date_format'), $state['expires_at'])) : '&mdash;'; ?></td>
+                    </tr>
+                <?php endforeach; ?>
+            <?php endif; ?>
+        </tbody>
+    </table>
+
+    <?php if ($total_pages > 1) : ?>
+        <div class="tablenav bottom"><div class="tablenav-pages">
+            <?php if ($page > 1) : ?>
+                <a class="button" href="<?php echo esc_url(add_query_arg(['page' => 'advpp-settings', 'tab' => 'compliance', 'compliance_status' => $status_filter, 'paged' => $page - 1], admin_url('admin.php'))); ?>">&lsaquo; <?php esc_html_e('Previous', 'advanced-password-policy'); ?></a>
+            <?php endif; ?>
+            <span class="paging-input"><?php echo esc_html(sprintf(__('%1$s of %2$s', 'advanced-password-policy'), number_format_i18n($page), number_format_i18n($total_pages))); ?></span>
+            <?php if ($page < $total_pages) : ?>
+                <a class="button" href="<?php echo esc_url(add_query_arg(['page' => 'advpp-settings', 'tab' => 'compliance', 'compliance_status' => $status_filter, 'paged' => $page + 1], admin_url('admin.php'))); ?>"><?php esc_html_e('Next', 'advanced-password-policy'); ?> &rsaquo;</a>
+            <?php endif; ?>
+        </div></div>
+    <?php endif; ?>
+    <?php
+}
+
 /**
- * Render native WordPress admin pagination controls (« ‹ [1] of N › »).
+ * Render native WordPress admin pagination controls.
  *
  * @param int    $total_items Total number of items.
  * @param int    $paged       Current page number.
@@ -742,7 +1321,7 @@ function advpp_render_wp_pagination($total_items, $paged, $total_pages, $which =
 }
 
 function advpp_render_audit_tab() {
-    $per_page = (int) apply_filters('advpp_audit_users_per_page', 20);
+    $per_page = max(1, min(100, (int) apply_filters('advpp_audit_users_per_page', 20)));
     // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only pagination parameter.
     $paged    = isset($_GET['paged']) ? max(1, absint(wp_unslash($_GET['paged']))) : 1;
 
@@ -772,6 +1351,7 @@ function advpp_render_audit_tab() {
                     <option value=""><?php esc_html_e('Bulk actions', 'advanced-password-policy'); ?></option>
                     <option value="force_expire"><?php esc_html_e('Force Expire', 'advanced-password-policy'); ?></option>
                     <option value="reset_timer"><?php esc_html_e('Reset Timer', 'advanced-password-policy'); ?></option>
+                    <option value="unlock_login"><?php esc_html_e('Unlock Login', 'advanced-password-policy'); ?></option>
                 </select>
                 <button type="submit" name="advpp_bulk_apply" value="1" class="button action"><?php esc_html_e('Apply', 'advanced-password-policy'); ?></button>
             </div>
@@ -788,19 +1368,32 @@ function advpp_render_audit_tab() {
                     <th><?php esc_html_e('User', 'advanced-password-policy'); ?></th>
                     <th><?php esc_html_e('Role', 'advanced-password-policy'); ?></th>
                     <th><?php esc_html_e('Policy Status', 'advanced-password-policy'); ?></th>
+                    <th><?php esc_html_e('Login Lockout', 'advanced-password-policy'); ?></th>
                     <th><?php esc_html_e('Last Login & IP', 'advanced-password-policy'); ?></th>
                     <th><?php esc_html_e('Actions', 'advanced-password-policy'); ?></th>
                 </tr>
             </thead>
             <tbody>
                 <?php if (empty($users)) : ?>
-                    <tr><td colspan="6"><?php esc_html_e('No users found.', 'advanced-password-policy'); ?></td></tr>
+                    <tr><td colspan="7"><?php esc_html_e('No users found.', 'advanced-password-policy'); ?></td></tr>
                 <?php else : ?>
                     <?php foreach ($users as $user) :
                         $excluded    = advpp_is_user_excluded($user->ID);
                         $last_change = (int) get_user_meta($user->ID, ADVPP_META_LAST_CHANGED, true);
                         $last_login  = (int) get_user_meta($user->ID, ADVPP_META_LAST_LOGIN, true);
                         $last_ip     = (string) get_user_meta($user->ID, ADVPP_META_LAST_LOGIN_IP, true);
+                        $active_login_lockouts = advpp_get_active_login_lockouts($user->ID);
+                        $login_lockout_count = count($active_login_lockouts);
+                        $login_lockout_status = '<span style="color:#00a32a;">' . esc_html__('Not blocked', 'advanced-password-policy') . '</span>';
+                        if ($login_lockout_count > 0) {
+                            $latest_lock_expiry = max(array_map(static function ($record) {
+                                return absint($record['expires'] ?? 0);
+                            }, $active_login_lockouts));
+                            $minutes_remaining = max(1, (int) ceil(($latest_lock_expiry - time()) / MINUTE_IN_SECONDS));
+                            $login_lockout_status = '<span style="color:#d63638;font-weight:600;">'
+                                . esc_html(sprintf(_n('Blocked from %d source (about %d min)', 'Blocked from %d sources (about %d min)', $login_lockout_count, 'advanced-password-policy'), $login_lockout_count, $minutes_remaining))
+                                . '</span>';
+                        }
 
                         if ($excluded) {
                             $status_html = '<span style="color:#2271b1;font-weight:600;">' . esc_html__('Excluded (LDAP/Role)', 'advanced-password-policy') . '</span>';
@@ -830,16 +1423,21 @@ function advpp_render_audit_tab() {
                             add_query_arg(['page' => 'advpp-settings', 'tab' => 'audit', 'paged' => $paged, 'advpp_action' => 'reset_timer', 'user_id' => $user->ID], admin_url('admin.php')),
                             'advpp_user_action_' . $user->ID
                         );
+                        $unlock_url = wp_nonce_url(
+                            add_query_arg(['page' => 'advpp-settings', 'tab' => 'audit', 'paged' => $paged, 'advpp_action' => 'unlock_login', 'user_id' => $user->ID], admin_url('admin.php')),
+                            'advpp_user_action_' . $user->ID
+                        );
                     ?>
                     <tr>
                         <th scope="row" class="check-column">
-                            <?php if (!$excluded) : ?>
+                            <?php if (!$excluded || $login_lockout_count > 0) : ?>
                                 <input type="checkbox" name="advpp_user_ids[]" value="<?php echo esc_attr($user->ID); ?>" />
                             <?php endif; ?>
                         </th>
                         <td><strong><?php echo esc_html($user->user_login); ?></strong><br><small><?php echo esc_html($user->user_email); ?></small></td>
                         <td><?php echo esc_html(implode(', ', $user->roles)); ?></td>
                         <td><?php echo wp_kses_post($status_html); ?></td>
+                        <td><?php echo wp_kses_post($login_lockout_status); ?></td>
                         <td>
                             <?php if ($last_login) : ?>
                                 <?php echo esc_html(wp_date(get_option('date_format') . ' ' . get_option('time_format'), $last_login)); ?>
@@ -852,7 +1450,10 @@ function advpp_render_audit_tab() {
                             <?php if (!$excluded) : ?>
                                 <a href="<?php echo esc_url($expire_url); ?>" class="button button-small"><?php esc_html_e('Force Expire', 'advanced-password-policy'); ?></a>
                                 <a href="<?php echo esc_url($reset_url); ?>" class="button button-small"><?php esc_html_e('Reset Timer', 'advanced-password-policy'); ?></a>
-                            <?php else : ?>
+                            <?php endif; ?>
+                            <?php if ($login_lockout_count > 0) : ?>
+                                <a href="<?php echo esc_url($unlock_url); ?>" class="button button-small"><?php esc_html_e('Unlock Login', 'advanced-password-policy'); ?></a>
+                            <?php elseif ($excluded) : ?>
                                 —
                             <?php endif; ?>
                         </td>
@@ -874,6 +1475,14 @@ function advpp_render_log_tab() {
     $logs = get_option(ADVPP_LOG_OPTION_KEY, []);
     if (!is_array($logs)) {
         $logs = [];
+    }
+    $retention_days = absint(advpp_get_settings()['log_retention_days']);
+    if ($retention_days > 0) {
+        $cutoff = time() - ($retention_days * DAY_IN_SECONDS);
+        $logs = array_values(array_filter($logs, static function ($item) use ($cutoff) {
+            return is_array($item) && isset($item['time']) && (int) $item['time'] >= $cutoff;
+        }));
+        update_option(ADVPP_LOG_OPTION_KEY, $logs, false);
     }
     ?>
     <form method="post" style="margin:15px 0;">
@@ -899,9 +1508,13 @@ function advpp_render_log_tab() {
                     $status = $entry['status'] ?? 'success';
                     $is_failed = ($status === 'failed');
 
-                    $status_badge = $is_failed
-                        ? '<span style="color:#d63638;font-weight:600;">' . esc_html__('Failed', 'advanced-password-policy') . '</span>'
-                        : '<span style="color:#00a32a;font-weight:600;">' . esc_html__('Success', 'advanced-password-policy') . '</span>';
+                    if ($status === 'locked') {
+                        $status_badge = '<span style="color:#d63638;font-weight:600;">' . esc_html__('Account Locked', 'advanced-password-policy') . '</span>';
+                    } elseif ($is_failed) {
+                        $status_badge = '<span style="color:#d63638;font-weight:600;">' . esc_html__('Failed', 'advanced-password-policy') . '</span>';
+                    } else {
+                        $status_badge = '<span style="color:#00a32a;font-weight:600;">' . esc_html__('Success', 'advanced-password-policy') . '</span>';
+                    }
 
                     $account_type = isset($entry['excluded'])
                         ? ($entry['excluded'] ? __('Excluded (LDAP/Role)', 'advanced-password-policy') : __('Local WordPress', 'advanced-password-policy'))
@@ -950,7 +1563,8 @@ function advpp_validate_password_complexity($errors, $update, $user = null) {
     if ($s['require_symbol'])    $pattern .= '(?=.*[\W_])';
     $pattern .= '.{' . absint($s['min_length']) . ',}$/';
 
-    if (!preg_match($pattern, $password)) {
+    $password_matches_policy = preg_match($pattern, $password);
+    if ($password_matches_policy !== 1) {
         $errors->add(
             'weak_password',
             sprintf(
@@ -982,13 +1596,19 @@ function advpp_store_password_history($user_id, $plain_password) {
     }
 
     $s       = advpp_get_settings();
+    if ($s['history_count'] <= 0) {
+        delete_user_meta($user_id, ADVPP_META_HISTORY);
+        update_user_meta($user_id, ADVPP_META_LAST_CHANGED, time());
+        delete_user_meta($user_id, ADVPP_META_WARNING_SENT);
+        return;
+    }
     $history = get_user_meta($user_id, ADVPP_META_HISTORY, true);
     if (!is_array($history)) {
         $history = [];
     }
 
     $history[] = wp_hash_password($plain_password);
-    if ($s['history_count'] > 0 && count($history) > $s['history_count']) {
+    if (count($history) > $s['history_count']) {
         $history = array_slice($history, -$s['history_count']);
     }
 
@@ -1059,7 +1679,7 @@ function advpp_enqueue_realtime_js_validator() {
             const li = document.createElement("li");
             li.id = "advpp-chk-" + c.id;
             li.style.margin = "3px 0";
-            li.textContent = "○ " + c.label;
+            li.textContent = "? " + c.label;
             box.appendChild(li);
         });
 
@@ -1072,13 +1692,13 @@ function advpp_enqueue_realtime_js_validator() {
                 if (!li) return;
                 if (val.length === 0) {
                     li.style.color = "#50575e";
-                    li.textContent = "○ " + c.label;
+                    li.textContent = "? " + c.label;
                 } else if (c.test(val)) {
                     li.style.color = "#00a32a";
-                    li.textContent = "✓ " + c.label;
+                    li.textContent = "? " + c.label;
                 } else {
                     li.style.color = "#d63638";
-                    li.textContent = "✗ " + c.label;
+                    li.textContent = "? " + c.label;
                 }
             });
         }
@@ -1136,19 +1756,81 @@ function advpp_append_login_log($entry) {
         $logs = [];
     }
 
+    $retention_days = absint($s['log_retention_days'] ?? 30);
+    if ($retention_days > 0) {
+        $cutoff = time() - ($retention_days * DAY_IN_SECONDS);
+        $logs = array_values(array_filter($logs, static function ($item) use ($cutoff) {
+            return is_array($item) && isset($item['time']) && (int) $item['time'] >= $cutoff;
+        }));
+    }
     array_unshift($logs, $entry);
     $logs = array_slice($logs, 0, absint($s['log_max_entries']));
     update_option(ADVPP_LOG_OPTION_KEY, $logs, false);
 }
 
+/** Enforce expiration before WordPress issues an authentication cookie. */
+add_filter('wp_authenticate_user', function ($user, $password) {
+    if (is_wp_error($user) || !($user instanceof WP_User) || advpp_is_user_excluded($user->ID)) {
+        return $user;
+    }
+
+    $settings = advpp_get_settings();
+    if ((int) $settings['expire_days'] <= 0) {
+        return $user;
+    }
+
+    $last_changed = (int) get_user_meta($user->ID, ADVPP_META_LAST_CHANGED, true);
+    if ($last_changed === 0) {
+        update_user_meta($user->ID, ADVPP_META_LAST_CHANGED, time());
+        return $user;
+    }
+
+    if ((time() - $last_changed) < ((int) $settings['expire_days'] * DAY_IN_SECONDS)) {
+        return $user;
+    }
+
+    do_action('advpp_user_password_expired', $user, $settings['block_policy']);
+    if ($settings['block_policy'] === 'notice') {
+        return $user;
+    }
+    if ($settings['block_policy'] === 'die') {
+        wp_die(
+            esc_html__('Your password has expired. Use the password reset link to choose a new password.', 'advanced-password-policy'),
+            esc_html__('Password Expired', 'advanced-password-policy'),
+            ['back_link' => true]
+        );
+    }
+
+    return new WP_Error(
+        'advpp_password_expired',
+        __('Your password has expired. Use the password reset link to choose a new password.', 'advanced-password-policy')
+    );
+}, 99, 2);
+
+add_filter('login_errors', function ($errors) {
+    $expired_message = __('Your password has expired. Use the password reset link to choose a new password.', 'advanced-password-policy');
+    if (strpos((string) $errors, $expired_message) !== false) {
+        $errors = esc_html($expired_message) . ' <a href="' . esc_url(wp_lostpassword_url()) . '">' . esc_html__('Reset your password', 'advanced-password-policy') . '</a>.';
+    }
+    global $advpp_login_attempt_feedback;
+    if (!empty($advpp_login_attempt_feedback)) {
+        $errors .= '<br><span class="advpp-login-attempt-feedback">' . esc_html($advpp_login_attempt_feedback) . '</span>';
+    }
+    return $errors;
+});
+
+
 /**
- * Record successful logins and enforce password expiration.
+ * Record successful logins after authentication has passed expiration checks.
  */
 add_action('wp_login', function ($user_login, $user) {
     $now      = time();
     $ip       = advpp_get_client_ip();
     $excluded = advpp_is_user_excluded($user->ID);
-    $s        = advpp_get_settings();
+    delete_transient(advpp_login_attempt_key('advpp_login_attempt_', $user_login, $ip));
+    delete_transient(advpp_login_attempt_key('advpp_login_lock_', $user_login, $ip));
+    delete_transient(advpp_login_attempt_key('advpp_login_attempt_', $user->user_email, $ip));
+    delete_transient(advpp_login_attempt_key('advpp_login_lock_', $user->user_email, $ip));
 
     // 1. Record Successful Login
     update_user_meta($user->ID, ADVPP_META_LAST_LOGIN, $now);
@@ -1164,57 +1846,83 @@ add_action('wp_login', function ($user_login, $user) {
         'excluded'   => $excluded ? 1 : 0,
     ]);
 
-    // 2. Check Expiration (only for non-excluded users when expire_days > 0)
-    if ($excluded || $s['expire_days'] <= 0) {
-        return;
-    }
-
-    $last_change = (int) get_user_meta($user->ID, ADVPP_META_LAST_CHANGED, true);
-    if (!$last_change) {
-        update_user_meta($user->ID, ADVPP_META_LAST_CHANGED, $now);
-        return;
-    }
-
-    $age_days = ($now - $last_change) / DAY_IN_SECONDS;
-    if ($age_days >= $s['expire_days']) {
-        /**
-         * Fires when a user attempts to log in with an expired password.
-         *
-         * @param WP_User $user   User object.
-         * @param string  $policy Active blocking policy ('redirect', 'die', 'notice').
-         */
-        do_action('advpp_user_password_expired', $user, $s['block_policy']);
-
-        if ($s['block_policy'] === 'die') {
-            wp_logout();
-            wp_die(
-                esc_html__('Your password has expired. Please reset your password to log in.', 'advanced-password-policy'),
-                esc_html__('Password Expired', 'advanced-password-policy'),
-                ['back_link' => true]
-            );
-        } elseif ($s['block_policy'] === 'redirect') {
-            wp_logout();
-            wp_safe_redirect(add_query_arg('advpp_expired', '1', wp_lostpassword_url()));
-            exit;
-        }
-    }
 }, 10, 2);
 
 /**
  * Record failed login attempts (WP 5.4+ passes WP_Error as 2nd parameter).
  */
 add_action('wp_login_failed', function ($username, $error = null) {
-    $clean_user = sanitize_text_field((string) $username);
+    $attempt_username = is_scalar($username) ? (string) $username : '';
+    $clean_user = sanitize_text_field($attempt_username);
     $reason     = ($error instanceof WP_Error && $error->get_error_code())
         ? sanitize_key($error->get_error_code())
         : 'authentication_failed';
 
-    // Try to resolve if the attempted account exists to classify Local vs LDAP
-    $user     = get_user_by('login', $clean_user);
-    if (!$user && is_email($clean_user)) {
-        $user = get_user_by('email', $clean_user);
+    $credential_error_codes = ['incorrect_password', 'invalid_username', 'invalid_email'];
+    $error_codes = $error instanceof WP_Error ? $error->get_error_codes() : [];
+    $settings = advpp_get_settings();
+    global $advpp_login_attempt_feedback;
+    $login_lockout_started = false;
+    $active_lockout_minutes = $settings['max_login_attempts'] > 0
+        ? advpp_login_lockout_remaining($attempt_username)
+        : 0;
+    if ($active_lockout_minutes > 0) {
+        // Some authentication providers replace the authenticate error before this hook runs.
+        // Keep audit output and the login form aligned with the actual active lockout.
+        $reason = 'advpp_login_locked';
+        $advpp_login_attempt_feedback = sprintf(
+            /* translators: %d: minutes remaining in the login lockout */
+            __('This username and IP are blocked. Try again in about %d minute(s).', 'advanced-password-policy'),
+            $active_lockout_minutes
+        );
+    }
+    $user = get_user_by('login', $attempt_username);
+    if (!$user && is_email($attempt_username)) {
+        $user = get_user_by('email', $attempt_username);
+    }
+    if (!$user && $clean_user !== $attempt_username) {
+        $user = get_user_by('login', $clean_user);
+        if (!$user && is_email($clean_user)) {
+            $user = get_user_by('email', $clean_user);
+        }
     }
 
+    if (
+        $settings['max_login_attempts'] > 0
+        // A retry during an active lockout must not recreate or extend the attempt counter.
+        && $active_lockout_minutes === 0
+        && !in_array('advpp_login_locked', $error_codes, true)
+        && array_intersect($credential_error_codes, $error_codes)
+    ) {
+        $attempt_key = advpp_login_attempt_key('advpp_login_attempt_', $attempt_username);
+        $attempts = (int) get_transient($attempt_key) + 1;
+        if ($attempts >= $settings['max_login_attempts']) {
+            $lock_key = advpp_login_attempt_key('advpp_login_lock_', $attempt_username);
+            $lock_expires = time() + ($settings['login_lockout_minutes'] * MINUTE_IN_SECONDS);
+            set_transient($lock_key, $lock_expires, $settings['login_lockout_minutes'] * MINUTE_IN_SECONDS);
+            delete_transient($attempt_key);
+            if ($user) {
+                advpp_register_user_login_lockout($user->ID, $lock_key, $attempt_key, $lock_expires);
+            }
+            // The lockout event is appended after the failed-attempt entry below.
+            $login_lockout_started = true;
+            $advpp_login_attempt_feedback = sprintf(
+                /* translators: %d: duration of the login lockout in minutes */
+                __('You have reached the failed-login limit. This username and IP are blocked for %d minute(s).', 'advanced-password-policy'),
+                $settings['login_lockout_minutes']
+            );
+        } else {
+            set_transient($attempt_key, $attempts, $settings['login_attempt_window_minutes'] * MINUTE_IN_SECONDS);
+            $attempts_left = $settings['max_login_attempts'] - $attempts;
+            $advpp_login_attempt_feedback = sprintf(
+                /* translators: %d: failed login attempts remaining before lockout */
+                _n('%d attempt remaining before lockout.', '%d attempts remaining before lockout.', $attempts_left, 'advanced-password-policy'),
+                $attempts_left
+            );
+        }
+    }
+
+    // Classify known accounts for the login audit.
     $excluded = $user ? (advpp_is_user_excluded($user->ID) ? 1 : 0) : null;
 
     advpp_append_login_log([
@@ -1226,10 +1934,23 @@ add_action('wp_login_failed', function ($username, $error = null) {
         'ip'         => advpp_get_client_ip(),
         'excluded'   => $excluded,
     ]);
+
+    if ($login_lockout_started) {
+        // Login logs are newest-first, so insert the lockout transition after its triggering failure.
+        advpp_append_login_log([
+            'time'       => time(),
+            'user_id'    => $user ? $user->ID : 0,
+            'user_login' => $clean_user !== '' ? $clean_user : '(empty)',
+            'status'     => 'locked',
+            'reason'     => 'login_lockout_started',
+            'ip'         => advpp_get_client_ip(),
+            'excluded'   => $excluded,
+        ]);
+    }
 }, 10, 2);
 
 /**
- * Show clear message on Lost Password screen when redirected due to expiration.
+ * Show a clear message on the Lost Password screen for older expiration links.
  */
 add_filter('login_message', function ($message) {
     // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only display flag after redirect.
@@ -1270,13 +1991,21 @@ add_action('admin_notices', function () {
 /**
  * Daily WP-Cron: send warning emails to local users nearing expiration.
  */
-add_action(ADVPP_CRON_HOOK, function () {
+add_action(ADVPP_CRON_HOOK, function ($offset = 0) {
     $s = advpp_get_settings();
     if ($s['expire_days'] <= 0 || $s['warning_days'] <= 0) {
         return;
     }
 
-    $users = get_users(['fields' => ['ID', 'user_email', 'display_name']]);
+    $batch_size = $s['warning_email_batch_size'];
+    $offset = max(0, absint($offset));
+    $users = get_users([
+        'fields' => ['ID', 'user_email', 'display_name'],
+        'number' => $batch_size,
+        'offset' => $offset,
+        'orderby' => 'ID',
+        'order' => 'ASC',
+    ]);
     $now   = time();
 
     foreach ($users as $user) {
@@ -1322,7 +2051,11 @@ add_action(ADVPP_CRON_HOOK, function () {
             }
         }
     }
-});
+
+    if (count($users) === $batch_size) {
+        wp_schedule_single_event(time() + 10, ADVPP_CRON_HOOK, [$offset + $batch_size]);
+    }
+}, 10, 1);
 
 // =========================================================================
 // 6. WP-CLI COMMANDS
@@ -1369,12 +2102,12 @@ if (defined('WP_CLI') && WP_CLI) {
                 }
             }
 
-            if ($excluded > 0) WP_CLI::log(sprintf('Excluded %d user(s) via LDAP/Role rules.', $excluded));
-            if ($expired)      WP_CLI::error('Expired passwords: ' . implode(', ', $expired));
-            if ($warning)      WP_CLI::warning('Nearing expiration: ' . implode(', ', $warning));
-            if ($uninit)       WP_CLI::warning('Timer not initialized: ' . implode(', ', $uninit));
+            if ($excluded > 0) WP_CLI::log(sprintf(__('Excluded %d user(s) via LDAP/Role rules.', 'advanced-password-policy'), $excluded));
+            if ($expired)      WP_CLI::error(sprintf(__('Expired passwords: %s', 'advanced-password-policy'), implode(', ', $expired)));
+            if ($warning)      WP_CLI::warning(sprintf(__('Nearing expiration: %s', 'advanced-password-policy'), implode(', ', $warning)));
+            if ($uninit)       WP_CLI::warning(sprintf(__('Timer not initialized: %s', 'advanced-password-policy'), implode(', ', $uninit)));
 
-            WP_CLI::success('All local user passwords are compliant.');
+            WP_CLI::success(__('All local user passwords are compliant.', 'advanced-password-policy'));
         }
 
         /**
@@ -1391,7 +2124,7 @@ if (defined('WP_CLI') && WP_CLI) {
             $user = $this->resolve_user($args[0]);
             update_user_meta($user->ID, ADVPP_META_LAST_CHANGED, 1);
             delete_user_meta($user->ID, ADVPP_META_WARNING_SENT);
-            WP_CLI::success(sprintf('Password for "%s" marked as expired.', $user->user_login));
+            WP_CLI::success(sprintf(__('Password for "%s" marked as expired.', 'advanced-password-policy'), $user->user_login));
         }
 
         /**
@@ -1420,18 +2153,18 @@ if (defined('WP_CLI') && WP_CLI) {
                     delete_user_meta($uid, ADVPP_META_WARNING_SENT);
                     $count++;
                 }
-                WP_CLI::success(sprintf('Reset password timer for %d local user(s).', $count));
+                WP_CLI::success(sprintf(__('Reset password timer for %d local user(s).', 'advanced-password-policy'), $count));
                 return;
             }
 
             if (empty($args[0])) {
-                WP_CLI::error('Please specify a <user> or pass --all.');
+                WP_CLI::error(__('Please specify a <user> or pass --all.', 'advanced-password-policy'));
             }
 
             $user = $this->resolve_user($args[0]);
             update_user_meta($user->ID, ADVPP_META_LAST_CHANGED, time());
             delete_user_meta($user->ID, ADVPP_META_WARNING_SENT);
-            WP_CLI::success(sprintf('Password timer reset for "%s".', $user->user_login));
+            WP_CLI::success(sprintf(__('Password timer reset for "%s".', 'advanced-password-policy'), $user->user_login));
         }
 
         private function resolve_user($identifier) {
@@ -1440,7 +2173,7 @@ if (defined('WP_CLI') && WP_CLI) {
                 $user = get_user_by('email', $identifier);
             }
             if (!$user) {
-                WP_CLI::error(sprintf('User "%s" not found.', $identifier));
+                WP_CLI::error(sprintf(__('User "%s" not found.', 'advanced-password-policy'), $identifier));
             }
             return $user;
         }

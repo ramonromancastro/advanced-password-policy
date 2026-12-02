@@ -31,6 +31,7 @@ $advpp_user_meta_keys = [
     '_advpp_password_warning_sent',
     '_advpp_last_login',
     '_advpp_last_login_ip',
+    '_advpp_login_lockouts',
 ];
 
 foreach ($advpp_user_meta_keys as $advpp_meta_key) {

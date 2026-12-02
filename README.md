@@ -12,13 +12,16 @@ Works seamlessly as both a **standard WordPress plugin** and a **Must-Use (`mu-p
 - **Real-Time JavaScript Validation:** Live visual checklist on Profile, User Edit, and Password Reset screens (supports manual typing and WordPress auto-generated passwords).
 - **Password History:** Prevents users from reusing their last *N* passwords using salted `wp_check_password()` verification.
 - **Configurable Expiration & Blocking Policies:**
-  - **Redirect (Recommended):** Logs the user out and redirects to the Lost Password screen with a clear expiration notice.
+  - **Password reset link (Recommended):** Blocks authentication before issuing a session cookie and provides a direct password reset link.
   - **Hard Block (`wp_die`):** Blocks login immediately until the password is reset.
   - **Soft Warning:** Allows login while displaying a persistent admin notice prompting a password update.
-- **Automated Daily Reminders (WP-Cron):** Sends daily warning emails *X* days before expiration without requiring the user to log in first.
+- **Automated Daily Reminders (WP-Cron):** Sends daily warning emails *X* days before expiration without requiring the user to log in first. The number of accounts checked per batch is configurable (1–1,000; default 100); large batches can increase server load and produce email bursts.
 - **Flexible LDAP / SSO Exclusions:** Exclude externally managed accounts by **WordPress Role** or custom **`user_meta` rules** (`meta_key=meta_value` or non-empty `meta_key`).
-- **Paginated User Audit & Bulk Actions:** Native WordPress pagination, compliance status, last login/IP, and single or bulk *Force Expire* / *Reset Timer* actions.
-- **Login Log (Success & Failed):** Tracks successful logins and failed authentication attempts (`wp_login_failed`) with timestamp, username, status, error reason, IP address, and account type.
+- **Paginated User Audit & Bulk Actions:** Native WordPress pagination, compliance status, last login/IP, and single or bulk *Force Expire*, *Reset Timer*, and login unlock actions. Active login blocks are shown per user.
+- **Compliance Report & Policy Preview:** View password expiration status totals and a filterable account list, export the report to CSV, and preview how policy changes affect account status and expiration dates before saving.
+- **Login Log (Success & Failed):** Tracks successful logins, failed authentication attempts, when a lockout starts, and attempts rejected during an active lockout, with timestamp, username, status, reason, IP address, and account type.
+- **Login Log Retention:** Prunes entries by configurable age as well as a maximum entry count. Logs contain usernames and IP addresses; set retention days to `0` to disable age-based pruning.
+- **Failed Login Lockout:** Shows remaining attempts after each incorrect credential and blocks a username/IP pair at the configured limit. The attempt window and lock duration are independently configurable from 1 minute to 24 hours. Set the attempt limit to `0` to disable lockouts.
 - **WP-CLI Integration:** Audit compliance, force expiration, and reset timers from the command line.
 - **Clean Uninstall:** Includes `uninstall.php` to remove all options, `_advpp_*` user metadata, and cron events upon deletion.
 

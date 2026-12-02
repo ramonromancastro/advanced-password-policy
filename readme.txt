@@ -4,7 +4,7 @@ Tags: password policy, password expiration, ldap, login audit, security
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 2.2.0
+Stable tag: 2.7.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -22,13 +22,15 @@ Whether you manage a standard WordPress site or a corporate environment integrat
 * **Real-Time Visual Checklist:** Displays a live validation checklist on the Profile, User Edit, and Password Reset screens—supporting both manual typing and WordPress auto-generated passwords.
 * **Password History:** Prevents users from reusing their last *N* passwords using WordPress core salted password hashing (`wp_check_password()`).
 * **Configurable Expiration & Blocking Policies:**
-  * **Redirect (Recommended):** Logs out users with expired passwords and redirects them to the Lost Password screen with a clear expiration notice.
+  * **Password reset link (Recommended):** Blocks authentication before issuing a session cookie and provides a direct password reset link.
   * **Hard Block (`wp_die`):** Immediately blocks login until the password is reset.
   * **Soft Warning:** Allows login while displaying a persistent admin notice prompting a password change.
-* **Automated Daily Email Reminders (WP-Cron):** Sends daily warning emails *X* days before expiration so users can update their password before being locked out.
+* **Automated Daily Email Reminders (WP-Cron):** Sends daily warning emails *X* days before expiration so users can update their password before being locked out. The number of accounts checked per batch is configurable (1–1,000; default 100); large batches can increase server load and produce email bursts.
 * **Flexible LDAP & SSO Exclusions:** Exempt externally managed accounts by **WordPress Role** or custom **`user_meta` rules** (supports both `meta_key=meta_value` and non-empty `meta_key` checks).
-* **Paginated User Audit & Bulk Actions:** Native WordPress table pagination, compliance status overview, last login timestamp/IP, and single or bulk *Force Expire* and *Reset Timer* actions.
-* **Login Log (Success & Failed):** Tracks both successful logins and failed login attempts (`wp_login_failed`) with timestamp, username, status, error reason, IP address, and account type.
+* **Paginated User Audit & Bulk Actions:** Native WordPress table pagination, compliance status overview, last login timestamp/IP, and single or bulk *Force Expire*, *Reset Timer*, and login unlock actions. Active login blocks are shown per user.
+* **Compliance Report & Policy Preview:** View password expiration status totals and a filterable account list, export the report to CSV, and preview how policy changes affect account status and expiration dates before saving.
+* **Login Log (Success & Failed):** Tracks successful logins, failed authentication attempts, when a lockout starts, and attempts rejected during an active lockout, with timestamp, username, status, reason, IP address, and account type. Entries are pruned by age and maximum count; set retention days to `0` to disable age-based pruning.
+* **Failed Login Lockout:** Shows the remaining attempts after each incorrect credential and blocks a username/IP pair at the configured limit. The attempt window and lock duration are independently configurable from 1 minute to 24 hours; set the maximum to `0` to disable lockouts.
 * **WP-CLI Commands:** Check compliance (`wp advpp status`), force expiration (`wp advpp expire`), and reset timers (`wp advpp reset-timer`) from the command line.
 * **Must-Use Plugin Compatible:** Works seamlessly in `wp-content/plugins/` or `wp-content/mu-plugins/`.
 
@@ -68,6 +70,28 @@ When deleted from the WordPress **Plugins** screen, `uninstall.php` automaticall
 
 == Changelog ==
 
+= 2.7.0 =
+* Added a password expiration compliance report with status filters and CSV export.
+* Added a policy impact preview that shows affected accounts and expiration date changes before settings are saved.
+
+= 2.6.0 =
+* Added a configurable user batch size for password expiration reminder processing, with guidance about server and email load.
+
+= 2.5.0 =
+* Prevented retries during an active login lockout from resetting the failed-attempt countdown.
+* Added per-user lockout status and individual or bulk unlock actions to the user audit table.
+* Added a configurable failed-login attempt window and grouped settings into sections.
+
+= 2.4.0 =
+* Added configurable failed-login limits and timed username/IP lockouts.
+* Counts only incorrect username/password failures and clears the counter after a successful login.
+
+= 2.3.0 =
+* Enforced password expiration before issuing authentication cookies and added an explicit reset path.
+* Bounded password minimum length and history size; disabling history now removes stored hashes.
+* Added age-based login log retention alongside the entry limit.
+* Processed expiration reminder emails in batches and capped audit page size.
+
 = 2.2.0 =
 * Added native WordPress pagination and bulk actions (*Force Expire* / *Reset Timer*) to the User Audit table.
 * Added failed login attempt logging via `wp_login_failed` with failure reason codes.
@@ -81,5 +105,14 @@ When deleted from the WordPress **Plugins** screen, `uninstall.php` automaticall
 
 == Upgrade Notice ==
 
-= 2.2.0 =
-Introduces unified `advpp_` database keys, paginated User Audit with bulk actions, failed login logging, and improved real-time validation for auto-generated passwords.
+= 2.7.0 =
+Adds a compliance report with CSV export and a preview of policy changes before saving.
+
+= 2.6.0 =
+Lets administrators tune how many accounts the daily password reminder process checks per batch.
+
+= 2.5.0 =
+Adds configurable failed-login windows, lockout status and individual or bulk unlock actions.
+
+= 2.4.0 =
+Adds configurable failed-login lockouts by username and source IP.
