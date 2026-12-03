@@ -103,6 +103,10 @@ function advpp_default_settings() {
         'max_login_attempts'  => 5,
         'login_lockout_minutes' => 15,
         'login_attempt_window_minutes' => 15,
+        'lockout_email_enabled' => 0,
+        'lockout_email_recipient' => get_option('admin_email', ''),
+        'lockout_email_subject' => 'Login lockout on {{site_name}}',
+        'lockout_email_body' => "A login lockout has been triggered.\n\nUser: {{username}}\nIP address: {{ip}}\nDate: {{date}}\nTime: {{time}}\nSite: {{site_name}}",
         'block_policy'        => 'redirect', // 'redirect', 'die', 'notice'
         'excluded_roles'      => [],
         'excluded_meta_rules' => "authenticated_by=ldap\nmo_ldap_user_dn\nadi_samaccountname\nsimple_ldap_login_dn\nauthldap_dn",
@@ -124,7 +128,47 @@ function advpp_get_settings() {
     $settings['max_login_attempts'] = min(100, absint($settings['max_login_attempts']));
     $settings['login_lockout_minutes'] = max(1, min(1440, absint($settings['login_lockout_minutes'])));
     $settings['login_attempt_window_minutes'] = max(1, min(1440, absint($settings['login_attempt_window_minutes'])));
+    $settings['lockout_email_enabled'] = empty($settings['lockout_email_enabled']) ? 0 : 1;
+    $settings['lockout_email_recipient'] = is_scalar($settings['lockout_email_recipient'])
+        ? sanitize_email((string) $settings['lockout_email_recipient'])
+        : '';
+    $settings['lockout_email_subject'] = is_scalar($settings['lockout_email_subject'])
+        ? sanitize_text_field((string) $settings['lockout_email_subject'])
+        : '';
+    $settings['lockout_email_body'] = is_scalar($settings['lockout_email_body'])
+        ? sanitize_textarea_field((string) $settings['lockout_email_body'])
+        : '';
     return $settings;
+}
+
+/** Send a login-lockout notification immediately without allowing mail errors to interrupt authentication. */
+function advpp_send_login_lockout_notification($details) {
+    if (!is_array($details)) {
+        return;
+    }
+
+    $settings = advpp_get_settings();
+    $recipient = $settings['lockout_email_recipient'];
+    if (empty($settings['lockout_email_enabled']) || !is_email($recipient)) {
+        return;
+    }
+
+    $timestamp = absint($details['timestamp'] ?? 0);
+    $replacements = [
+        '{{ip}}'        => sanitize_text_field((string) ($details['ip'] ?? '')),
+        '{{username}}'  => sanitize_text_field((string) ($details['username'] ?? '')),
+        '{{date}}'      => $timestamp ? wp_date(get_option('date_format'), $timestamp) : '',
+        '{{time}}'      => $timestamp ? wp_date(get_option('time_format'), $timestamp) : '',
+        '{{site_name}}' => wp_specialchars_decode(get_bloginfo('name'), ENT_QUOTES),
+    ];
+    $subject = sanitize_text_field(strtr($settings['lockout_email_subject'], $replacements));
+    $body = strtr($settings['lockout_email_body'], $replacements);
+
+    try {
+        wp_mail($recipient, $subject, $body, ['Content-Type: text/plain; charset=UTF-8']);
+    } catch (Throwable $exception) {
+        // Mail delivery is best-effort and must not break the login request.
+    }
 }
 
 /** Return the user's current password-expiration compliance state. */
@@ -570,8 +614,8 @@ add_action('admin_enqueue_scripts', function ($hook_suffix) {
 
 add_action('admin_menu', function () {
     add_menu_page(
-        __('Password Policy', 'advanced-password-policy'),
-        __('Password Policy', 'advanced-password-policy'),
+        'Advanced Password Policy & Login Audit',
+        'Password Policy',
         'manage_options',
         'advpp-settings',
         'advpp_render_admin_page',
@@ -785,7 +829,7 @@ function advpp_render_admin_header() {
             </div>
             <div>
                 <div class="advpp-title-row">
-                    <h1><?php esc_html_e('Advanced Password Policy & Login Audit', 'advanced-password-policy'); ?></h1>
+                    <h1><?php echo esc_html('Advanced Password Policy & Login Audit'); ?></h1>
                     <span class="advpp-badge advpp-badge--version">
                         <?php echo esc_html('v' . ADVPP_VERSION); ?>
                     </span>
@@ -857,6 +901,19 @@ function advpp_render_admin_page() {
         $max_login_attempts = isset($_POST['advpp_settings']['max_login_attempts']) ? min(100, absint(wp_unslash($_POST['advpp_settings']['max_login_attempts']))) : 5;
         $login_lockout_minutes = isset($_POST['advpp_settings']['login_lockout_minutes']) ? max(1, min(1440, absint(wp_unslash($_POST['advpp_settings']['login_lockout_minutes'])))) : 15;
         $login_attempt_window_minutes = isset($_POST['advpp_settings']['login_attempt_window_minutes']) ? max(1, min(1440, absint(wp_unslash($_POST['advpp_settings']['login_attempt_window_minutes'])))) : 15;
+        $lockout_email_enabled = isset($_POST['advpp_settings']['lockout_email_enabled']) ? 1 : 0;
+        $lockout_email_recipient_input = $_POST['advpp_settings']['lockout_email_recipient'] ?? '';
+        $lockout_email_recipient = is_scalar($lockout_email_recipient_input)
+            ? sanitize_email((string) wp_unslash($lockout_email_recipient_input))
+            : '';
+        $lockout_email_subject_input = $_POST['advpp_settings']['lockout_email_subject'] ?? '';
+        $lockout_email_subject = is_scalar($lockout_email_subject_input)
+            ? sanitize_text_field((string) wp_unslash($lockout_email_subject_input))
+            : '';
+        $lockout_email_body_input = $_POST['advpp_settings']['lockout_email_body'] ?? '';
+        $lockout_email_body = is_scalar($lockout_email_body_input)
+            ? sanitize_textarea_field((string) wp_unslash($lockout_email_body_input))
+            : '';
 
         $excluded_roles = [];
         if (isset($_POST['advpp_settings']['excluded_roles']) && is_array($_POST['advpp_settings']['excluded_roles'])) {
@@ -881,6 +938,10 @@ function advpp_render_admin_page() {
             'max_login_attempts'  => $max_login_attempts,
             'login_lockout_minutes' => $login_lockout_minutes,
             'login_attempt_window_minutes' => $login_attempt_window_minutes,
+            'lockout_email_enabled' => $lockout_email_enabled,
+            'lockout_email_recipient' => $lockout_email_recipient,
+            'lockout_email_subject' => $lockout_email_subject,
+            'lockout_email_body' => $lockout_email_body,
         ];
 
         if (isset($_POST['advpp_preview_policy'])) {
@@ -1065,6 +1126,36 @@ function advpp_render_settings_tab($submitted_settings = null, $policy_preview =
                     <p class="description"><?php esc_html_e('How long the username/IP pair is blocked after reaching the failed-attempt limit (maximum 24 hours).', 'advanced-password-policy'); ?></p>
                 </td>
             </tr>
+            <tr>
+                <th scope="row"><?php esc_html_e('Lockout Email Notification', 'advanced-password-policy'); ?></th>
+                <td>
+                    <label>
+                        <input type="checkbox" name="advpp_settings[lockout_email_enabled]" value="1" <?php checked(1, $s['lockout_email_enabled']); ?> />
+                        <?php esc_html_e('Send an email when a login lockout starts', 'advanced-password-policy'); ?>
+                    </label>
+                    <p class="description"><?php esc_html_e('The notification is sent immediately when a lockout starts. Email delivery failures are ignored and do not affect the login or the website.', 'advanced-password-policy'); ?></p>
+                </td>
+            </tr>
+            <tr>
+                <th scope="row"><label for="advpp-lockout-email-recipient"><?php esc_html_e('Lockout Email Recipient', 'advanced-password-policy'); ?></label></th>
+                <td>
+                    <input type="email" class="regular-text" id="advpp-lockout-email-recipient" name="advpp_settings[lockout_email_recipient]" value="<?php echo esc_attr($s['lockout_email_recipient']); ?>" />
+                    <p class="description"><?php esc_html_e('The address that receives lockout notifications. The default is the WordPress administration email.', 'advanced-password-policy'); ?></p>
+                </td>
+            </tr>
+            <tr>
+                <th scope="row"><label for="advpp-lockout-email-subject"><?php esc_html_e('Lockout Email Subject', 'advanced-password-policy'); ?></label></th>
+                <td>
+                    <input type="text" class="regular-text" id="advpp-lockout-email-subject" name="advpp_settings[lockout_email_subject]" value="<?php echo esc_attr($s['lockout_email_subject']); ?>" />
+                </td>
+            </tr>
+            <tr>
+                <th scope="row"><label for="advpp-lockout-email-body"><?php esc_html_e('Lockout Email Body', 'advanced-password-policy'); ?></label></th>
+                <td>
+                    <textarea id="advpp-lockout-email-body" name="advpp_settings[lockout_email_body]" rows="8" class="large-text code"><?php echo esc_textarea($s['lockout_email_body']); ?></textarea>
+                    <p class="description"><?php esc_html_e('Available placeholders: {{ip}}, {{username}}, {{date}}, {{time}}, and {{site_name}}.', 'advanced-password-policy'); ?></p>
+                </td>
+            </tr>
         </table>
         <p class="submit">
             <?php submit_button(__('Preview Policy Impact', 'advanced-password-policy'), 'secondary', 'advpp_preview_policy', false); ?>
@@ -1131,7 +1222,7 @@ function advpp_render_compliance_tab() {
     }
     // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only pagination parameter.
     $page = isset($_GET['paged']) ? max(1, absint(wp_unslash($_GET['paged']))) : 1;
-    $per_page = 50;
+    $per_page = max(1, min(100, (int) apply_filters('advpp_compliance_users_per_page', 20)));
     $settings = advpp_get_settings();
     $report = advpp_get_compliance_report($settings, $status_filter, $page, $per_page);
     $total_pages = max(1, (int) ceil($report['matching_count'] / $per_page));
@@ -1184,6 +1275,11 @@ function advpp_render_compliance_tab() {
         <?php submit_button(__('Filter', 'advanced-password-policy'), 'secondary', '', false); ?>
     </form>
 
+    <div class="tablenav top">
+        <?php advpp_render_wp_pagination($report['matching_count'], $page, $total_pages); ?>
+        <br class="clear" />
+    </div>
+
     <table class="widefat striped">
         <thead><tr>
             <th><?php esc_html_e('Username', 'advanced-password-policy'); ?></th>
@@ -1214,17 +1310,10 @@ function advpp_render_compliance_tab() {
         </tbody>
     </table>
 
-    <?php if ($total_pages > 1) : ?>
-        <div class="tablenav bottom"><div class="tablenav-pages">
-            <?php if ($page > 1) : ?>
-                <a class="button" href="<?php echo esc_url(add_query_arg(['page' => 'advpp-settings', 'tab' => 'compliance', 'compliance_status' => $status_filter, 'paged' => $page - 1], admin_url('admin.php'))); ?>">&lsaquo; <?php esc_html_e('Previous', 'advanced-password-policy'); ?></a>
-            <?php endif; ?>
-            <span class="paging-input"><?php echo esc_html(sprintf(__('%1$s of %2$s', 'advanced-password-policy'), number_format_i18n($page), number_format_i18n($total_pages))); ?></span>
-            <?php if ($page < $total_pages) : ?>
-                <a class="button" href="<?php echo esc_url(add_query_arg(['page' => 'advpp-settings', 'tab' => 'compliance', 'compliance_status' => $status_filter, 'paged' => $page + 1], admin_url('admin.php'))); ?>"><?php esc_html_e('Next', 'advanced-password-policy'); ?> &rsaquo;</a>
-            <?php endif; ?>
-        </div></div>
-    <?php endif; ?>
+    <div class="tablenav bottom">
+        <?php advpp_render_wp_pagination($report['matching_count'], $page, $total_pages, 'bottom'); ?>
+        <br class="clear" />
+    </div>
     <?php
 }
 
@@ -1945,6 +2034,12 @@ add_action('wp_login_failed', function ($username, $error = null) {
             'reason'     => 'login_lockout_started',
             'ip'         => advpp_get_client_ip(),
             'excluded'   => $excluded,
+        ]);
+
+        advpp_send_login_lockout_notification([
+            'username'  => $clean_user !== '' ? $clean_user : '(empty)',
+            'ip'        => advpp_get_client_ip(),
+            'timestamp' => time(),
         ]);
     }
 }, 10, 2);
