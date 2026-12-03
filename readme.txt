@@ -4,7 +4,7 @@ Tags: password policy, password expiration, ldap, login audit, security
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 2.7.0
+Stable tag: 2.7.1
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -70,6 +70,10 @@ When deleted from the WordPress **Plugins** screen, `uninstall.php` automaticall
 
 == Changelog ==
 
+= 2.7.1 =
+* Added configurable email notifications sent immediately when a login lockout starts.
+* Improved translation handling and sanitization for lockout email settings.
+
 = 2.7.0 =
 * Added a password expiration compliance report with status filters and CSV export.
 * Added a policy impact preview that shows affected accounts and expiration date changes before settings are saved.
@@ -104,6 +108,9 @@ When deleted from the WordPress **Plugins** screen, `uninstall.php` automaticall
 * Initial release with password complexity validation, expiration enforcement, password history, daily WP-Cron reminders, and WP-CLI support.
 
 == Upgrade Notice ==
+
+= 2.7.1 =
+Sends configured lockout notifications immediately and includes translation and input-handling improvements.
 
 = 2.7.0 =
 Adds a compliance report with CSV export and a preview of policy changes before saving.

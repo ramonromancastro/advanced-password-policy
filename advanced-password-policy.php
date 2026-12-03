@@ -3,7 +3,7 @@
  * Plugin Name:       Advanced Password Policy & Login Audit
  * Plugin URI:        https://github.com/ramonromancastro/advanced-password-policy
  * Description:       Enforces password complexity with real-time validation, password history, configurable expiration policies, daily WP-Cron warnings, flexible LDAP/SSO exclusions, login logging, and WP-CLI commands.
- * Version:           2.7.0
+ * Version:           2.7.1
  * Requires at least: 6.0
  * Requires PHP:      7.4
  * Author:            Ramón Román Castro
@@ -21,7 +21,7 @@ if (!defined('ABSPATH')) {
 // 1. CONSTANTS, COMPATIBILITY (STANDARD & MU-PLUGIN) & CRON LIFECYCLE
 // =========================================================================
 
-define('ADVPP_VERSION', '2.7.0');
+define('ADVPP_VERSION', '2.7.1');
 define('ADVPP_CRON_HOOK', 'advpp_daily_password_warning_event');
 define('ADVPP_OPTION_KEY', 'advpp_settings');
 define('ADVPP_LOG_OPTION_KEY', 'advpp_login_log');
@@ -37,14 +37,6 @@ define('ADVPP_META_LOGIN_LOCKOUTS', '_advpp_login_lockouts');
 function advpp_load_textdomain() {
     $domain = 'advanced-password-policy';
     $locales = array_unique([determine_locale(), get_locale()]);
-    $is_mu_plugin = defined('WPMU_PLUGIN_DIR')
-        && strpos(wp_normalize_path(__FILE__), wp_normalize_path(WPMU_PLUGIN_DIR)) === 0;
-
-    // Register the bundled directory for language switching and language-pack fallback.
-    if (!$is_mu_plugin) {
-        load_plugin_textdomain($domain, false, dirname(plugin_basename(__FILE__)) . '/languages');
-    }
-
     foreach ($locales as $locale) {
         $mofile = __DIR__ . '/languages/' . $domain . '-' . $locale . '.mo';
         if (is_readable($mofile)) {
@@ -342,10 +334,8 @@ function advpp_is_user_excluded($user_id, $settings_override = null) {
     // 1. Check excluded roles
     if (!empty($settings['excluded_roles']) && is_array($settings['excluded_roles'])) {
         $user = get_userdata($user_id);
-        if ($user && !empty($user->roles)) {
-            if (array_intersect($user->roles, $settings['excluded_roles'])) {
-                $excluded = true;
-            }
+        if ($user && !empty($user->roles) && array_intersect($user->roles, $settings['excluded_roles'])) {
+            $excluded = true;
         }
     }
 
@@ -668,7 +658,6 @@ add_action('admin_init', function () {
                 $state['expires_at'] ? wp_date('Y-m-d H:i:s', $state['expires_at']) : '',
             ]);
         });
-        fclose($output);
         exit;
     }
 
@@ -902,17 +891,17 @@ function advpp_render_admin_page() {
         $login_lockout_minutes = isset($_POST['advpp_settings']['login_lockout_minutes']) ? max(1, min(1440, absint(wp_unslash($_POST['advpp_settings']['login_lockout_minutes'])))) : 15;
         $login_attempt_window_minutes = isset($_POST['advpp_settings']['login_attempt_window_minutes']) ? max(1, min(1440, absint(wp_unslash($_POST['advpp_settings']['login_attempt_window_minutes'])))) : 15;
         $lockout_email_enabled = isset($_POST['advpp_settings']['lockout_email_enabled']) ? 1 : 0;
-        $lockout_email_recipient_input = $_POST['advpp_settings']['lockout_email_recipient'] ?? '';
-        $lockout_email_recipient = is_scalar($lockout_email_recipient_input)
-            ? sanitize_email((string) wp_unslash($lockout_email_recipient_input))
+        $lockout_email_recipient = isset($_POST['advpp_settings']['lockout_email_recipient'])
+            && is_scalar($_POST['advpp_settings']['lockout_email_recipient'])
+            ? sanitize_email(wp_unslash($_POST['advpp_settings']['lockout_email_recipient']))
             : '';
-        $lockout_email_subject_input = $_POST['advpp_settings']['lockout_email_subject'] ?? '';
-        $lockout_email_subject = is_scalar($lockout_email_subject_input)
-            ? sanitize_text_field((string) wp_unslash($lockout_email_subject_input))
+        $lockout_email_subject = isset($_POST['advpp_settings']['lockout_email_subject'])
+            && is_scalar($_POST['advpp_settings']['lockout_email_subject'])
+            ? sanitize_text_field(wp_unslash($_POST['advpp_settings']['lockout_email_subject']))
             : '';
-        $lockout_email_body_input = $_POST['advpp_settings']['lockout_email_body'] ?? '';
-        $lockout_email_body = is_scalar($lockout_email_body_input)
-            ? sanitize_textarea_field((string) wp_unslash($lockout_email_body_input))
+        $lockout_email_body = isset($_POST['advpp_settings']['lockout_email_body'])
+            && is_scalar($_POST['advpp_settings']['lockout_email_body'])
+            ? sanitize_textarea_field(wp_unslash($_POST['advpp_settings']['lockout_email_body']))
             : '';
 
         $excluded_roles = [];
@@ -1479,8 +1468,15 @@ function advpp_render_audit_tab() {
                                 return absint($record['expires'] ?? 0);
                             }, $active_login_lockouts));
                             $minutes_remaining = max(1, (int) ceil(($latest_lock_expiry - time()) / MINUTE_IN_SECONDS));
+                            /* translators: 1: number of blocked sources, 2: minutes remaining. */
+                            $lockout_status_text = _n(
+                                'Blocked from %1$d source (about %2$d min)',
+                                'Blocked from %1$d sources (about %2$d min)',
+                                $login_lockout_count,
+                                'advanced-password-policy'
+                            );
                             $login_lockout_status = '<span style="color:#d63638;font-weight:600;">'
-                                . esc_html(sprintf(_n('Blocked from %d source (about %d min)', 'Blocked from %d sources (about %d min)', $login_lockout_count, 'advanced-password-policy'), $login_lockout_count, $minutes_remaining))
+                                . esc_html(sprintf($lockout_status_text, $login_lockout_count, $minutes_remaining))
                                 . '</span>';
                         }
 
@@ -1646,10 +1642,18 @@ function advpp_validate_password_complexity($errors, $update, $user = null) {
     $s = advpp_get_settings();
 
     $pattern = '/^';
-    if ($s['require_lowercase']) $pattern .= '(?=.*[a-z])';
-    if ($s['require_uppercase']) $pattern .= '(?=.*[A-Z])';
-    if ($s['require_number'])    $pattern .= '(?=.*\d)';
-    if ($s['require_symbol'])    $pattern .= '(?=.*[\W_])';
+    if ($s['require_lowercase']) {
+        $pattern .= '(?=.*[a-z])';
+    }
+    if ($s['require_uppercase']) {
+        $pattern .= '(?=.*[A-Z])';
+    }
+    if ($s['require_number']) {
+        $pattern .= '(?=.*\d)';
+    }
+    if ($s['require_symbol']) {
+        $pattern .= '(?=.*[\W_])';
+    }
     $pattern .= '.{' . absint($s['min_length']) . ',}$/';
 
     $password_matches_policy = preg_match($pattern, $password);
@@ -2197,10 +2201,22 @@ if (defined('WP_CLI') && WP_CLI) {
                 }
             }
 
-            if ($excluded > 0) WP_CLI::log(sprintf(__('Excluded %d user(s) via LDAP/Role rules.', 'advanced-password-policy'), $excluded));
-            if ($expired)      WP_CLI::error(sprintf(__('Expired passwords: %s', 'advanced-password-policy'), implode(', ', $expired)));
-            if ($warning)      WP_CLI::warning(sprintf(__('Nearing expiration: %s', 'advanced-password-policy'), implode(', ', $warning)));
-            if ($uninit)       WP_CLI::warning(sprintf(__('Timer not initialized: %s', 'advanced-password-policy'), implode(', ', $uninit)));
+            if ($excluded > 0) {
+                /* translators: %d is the number of users excluded by LDAP or role rules. */
+                WP_CLI::log(sprintf(__('Excluded %d user(s) via LDAP/Role rules.', 'advanced-password-policy'), $excluded));
+            }
+            if ($expired) {
+                /* translators: %s is a comma-separated list of usernames whose passwords expired. */
+                WP_CLI::error(sprintf(__('Expired passwords: %s', 'advanced-password-policy'), implode(', ', $expired)));
+            }
+            if ($warning) {
+                /* translators: %s is a comma-separated list of usernames whose passwords are nearing expiration. */
+                WP_CLI::warning(sprintf(__('Nearing expiration: %s', 'advanced-password-policy'), implode(', ', $warning)));
+            }
+            if ($uninit) {
+                /* translators: %s is a comma-separated list of usernames whose password timers are not initialized. */
+                WP_CLI::warning(sprintf(__('Timer not initialized: %s', 'advanced-password-policy'), implode(', ', $uninit)));
+            }
 
             WP_CLI::success(__('All local user passwords are compliant.', 'advanced-password-policy'));
         }
@@ -2219,6 +2235,7 @@ if (defined('WP_CLI') && WP_CLI) {
             $user = $this->resolve_user($args[0]);
             update_user_meta($user->ID, ADVPP_META_LAST_CHANGED, 1);
             delete_user_meta($user->ID, ADVPP_META_WARNING_SENT);
+            /* translators: %s is the user's login name. */
             WP_CLI::success(sprintf(__('Password for "%s" marked as expired.', 'advanced-password-policy'), $user->user_login));
         }
 
@@ -2248,6 +2265,7 @@ if (defined('WP_CLI') && WP_CLI) {
                     delete_user_meta($uid, ADVPP_META_WARNING_SENT);
                     $count++;
                 }
+                /* translators: %d is the number of local users whose password timer was reset. */
                 WP_CLI::success(sprintf(__('Reset password timer for %d local user(s).', 'advanced-password-policy'), $count));
                 return;
             }
@@ -2259,6 +2277,7 @@ if (defined('WP_CLI') && WP_CLI) {
             $user = $this->resolve_user($args[0]);
             update_user_meta($user->ID, ADVPP_META_LAST_CHANGED, time());
             delete_user_meta($user->ID, ADVPP_META_WARNING_SENT);
+            /* translators: %s is the user's login name. */
             WP_CLI::success(sprintf(__('Password timer reset for "%s".', 'advanced-password-policy'), $user->user_login));
         }
 
@@ -2268,6 +2287,7 @@ if (defined('WP_CLI') && WP_CLI) {
                 $user = get_user_by('email', $identifier);
             }
             if (!$user) {
+                /* translators: %s is the user identifier that could not be found. */
                 WP_CLI::error(sprintf(__('User "%s" not found.', 'advanced-password-policy'), $identifier));
             }
             return $user;
